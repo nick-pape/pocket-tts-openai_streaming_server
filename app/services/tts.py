@@ -399,6 +399,12 @@ class TTSService:
 
                 # Cached states load on the CPU; keep each one where the model is.
                 state = _to_device(state, self._device)
+                if self._device == 'cuda':
+                    import torch
+
+                    # Cloning runs the audio encoder over the whole clip; without this
+                    # the allocator keeps that working memory (~900 MiB) reserved.
+                    torch.cuda.empty_cache()
 
                 # LRU insert (under the lock for consistency with the dict mutation
                 # in `reload_model.voice_cache.clear()`).
