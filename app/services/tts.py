@@ -30,6 +30,33 @@ def _ensure_pocket_tts():
             raise ImportError('pocket-tts not found. Install with: pip install pocket-tts') from exc
 
 
+def _to_device(obj, device: str):
+    """Move every tensor in a (nested) voice state to `device`."""
+    import torch
+
+    if isinstance(obj, torch.Tensor):
+        return obj.to(device)
+    if isinstance(obj, dict):
+        return {k: _to_device(v, device) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return type(obj)(_to_device(v, device) for v in obj)
+    return obj
+
+
+def _usable_device(requested: str) -> str:
+    """'cuda' only when a GPU is actually usable; anything else runs on CPU."""
+    if requested != 'cuda':
+        return 'cpu'
+    import torch
+
+    if torch.cuda.is_available():
+        return 'cuda'
+    logger.warning(
+        'POCKET_TTS_DEVICE=cuda but no usable GPU (torch %s); using CPU', torch.__version__
+    )
+    return 'cpu'
+
+
 class TTSService:
     """
     Service class for Text-to-Speech operations.
@@ -59,6 +86,8 @@ class TTSService:
         self._last_reload_error: str | None = None
 
         self.cache_dir: Path | None = Path(Config.VOICE_CACHE_DIR)
+        # Resolved in load_model (needs torch); 'cpu' or 'cuda'.
+        self._device = 'cpu'
 
     def _ensure_cache_dir(self) -> None:
         """Create the voice cache directory on first need. Tolerate read-only FS."""
@@ -90,7 +119,7 @@ class TTSService:
         # OSError) on serialization I/O failures, so we catch broadly. Keep
         # exc_info=True so unexpected failures stay diagnosable.
         try:
-            export_model_state(state, target)
+            export_model_state(_to_device(state, 'cpu'), target)
             logger.info(f'Saved cloned voice state to {target}')
         except Exception:
             logger.warning(f'Could not save voice cache to {target}', exc_info=True)
@@ -145,6 +174,11 @@ class TTSService:
                 effective_path = bundle_model
                 logger.info(f'Using bundled model: {effective_path}')
 
+        device = _usable_device(Config.requested_device())
+        if device == 'cuda' and quantize:
+            logger.warning('int8 quantization is CPU-only; loading full precision on CUDA')
+            quantize = False
+
         try:
             if effective_path:
                 logger.info(f'Loading model from: {effective_path}')
@@ -159,6 +193,14 @@ class TTSService:
                 self.model = TTSModel.load_model(quantize=quantize)
                 active = {'source': 'default', 'value': None, 'quantize': quantize}
 
+            if device == 'cuda':
+                self.model = self.model.to('cuda')
+            elif Config.CPU_THREADS > 0:
+                import torch
+
+                # pocket-tts pins torch to 1 thread on import; this runs after it.
+                torch.set_num_threads(Config.CPU_THREADS)
+            self._device = device
             self._model_loaded = True
             self._active = active
             if _is_boot:
@@ -355,6 +397,9 @@ class TTSService:
                     # Pre-made .safetensors OR built-in OR hf:// — let pocket-tts handle it.
                     state = self.model.get_state_for_audio_prompt(resolved_key)
 
+                # Cached states load on the CPU; keep each one where the model is.
+                state = _to_device(state, self._device)
+
                 # LRU insert (under the lock for consistency with the dict mutation
                 # in `reload_model.voice_cache.clear()`).
                 self.voice_cache[resolved_key] = state
@@ -481,6 +526,42 @@ class TTSService:
         logger.info(f'Starting streaming generation for {len(text)} chars')
         with self._lock:
             yield from self.model.generate_audio_stream(voice_state, text)
+
+    def request_device(self, device: str) -> str:
+        """Switch to `device` ('cpu' or 'cuda') by restarting this process.
+
+        Moving the model alone would leave the CUDA context (~300 MiB) on the GPU, so
+        the switch writes Config.DEVICE_FILE and re-executes the server. New requests
+        get 503 from now on; one already streaming finishes first (it holds _lock).
+        Returns 'unchanged', 'switching', or 'busy' (a reload is already running).
+        """
+        import os
+        import sys
+        import threading
+
+        if device not in ('cpu', 'cuda'):
+            raise ValueError(f"device must be 'cpu' or 'cuda', not {device!r}")
+        if not Config.DEVICE_FILE:
+            raise RuntimeError('POCKET_TTS_DEVICE_FILE is not set; device switching is disabled')
+        with self._state_lock:
+            if self._loading:
+                return 'busy'
+            Path(Config.DEVICE_FILE).write_text(device + '\n')
+            # Compare with what a restart would give: 'cuda' without a usable GPU
+            # comes back on CPU, so restarting for it would loop.
+            if _usable_device(device) == self._device:
+                return 'unchanged'
+            self._loading = True
+
+        def _restart():
+            with self._lock:  # wait for the stream in flight, then replace the process
+                logger.info(f'Restarting on {device} (was {self._device})')
+                for handler in logger.handlers:
+                    handler.flush()
+                os.execv(sys.executable, [sys.executable, *sys.argv])
+
+        threading.Timer(0.2, _restart).start()  # let the 202 go out first
+        return 'switching'
 
     def list_voices(self) -> list[dict]:
         """List built-in voices and custom voices (one entry per stem)."""

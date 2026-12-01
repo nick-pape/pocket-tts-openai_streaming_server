@@ -191,6 +191,40 @@ def post_model():
     ), 202
 
 
+@api.route('/v1/device', methods=['GET'])
+def get_device():
+    """The device the model runs on, and the one requested (env or POST /v1/device)."""
+    tts = get_tts_service()
+    return jsonify(
+        {
+            'device': tts._device if tts.is_loaded else None,
+            'requested': Config.requested_device(),
+            'switching': tts._loading,
+            'switchable': bool(Config.DEVICE_FILE),
+        }
+    )
+
+
+@api.route('/v1/device', methods=['POST'])
+def post_device():
+    """Move the model to 'cpu' or 'cuda'. The server restarts itself (a few seconds),
+    after any stream in flight; requests in between get 503. 200 if already there."""
+    data = request.json
+    device = data.get('device') if isinstance(data, dict) else None
+    if device not in ('cpu', 'cuda'):
+        return jsonify({'error': "Field 'device' must be 'cpu' or 'cuda'"}), 400
+    tts = get_tts_service()
+    try:
+        result = tts.request_device(device)
+    except RuntimeError as e:
+        return jsonify({'error': str(e)}), 403
+    if result == 'busy':
+        return jsonify({'error': 'A model reload is already in progress.'}), 409
+    if result == 'unchanged':
+        return jsonify({'status': 'unchanged', 'device': tts._device}), 200
+    return jsonify({'status': 'switching', 'device': device}), 202
+
+
 @api.route('/v1/audio/speech', methods=['POST'])
 def generate_speech():
     """

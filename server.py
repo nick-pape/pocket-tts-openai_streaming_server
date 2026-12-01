@@ -42,7 +42,10 @@ Environment Variables:
     POCKET_TTS_PORT         Server port (default: 49112)
     POCKET_TTS_MODEL_PATH   Path to model config file
     POCKET_TTS_LANGUAGE     Model language (e.g., english, french_24l)
-    POCKET_TTS_QUANTIZE     Enable int8 quantization (default: false)
+    POCKET_TTS_QUANTIZE     Enable int8 quantization (default: false; CPU only)
+    POCKET_TTS_DEVICE       cpu (default) or cuda; cuda falls back to CPU without a GPU
+    POCKET_TTS_CPU_THREADS  Torch threads on CPU (default: pocket-tts's 1)
+    POCKET_TTS_DEVICE_FILE  Enables POST /v1/device; holds the device chosen there
     POCKET_TTS_VOICES_DIR   Path to voices directory
     POCKET_TTS_STREAM_DEFAULT Enable streaming by default
     POCKET_TTS_TEXT_PREPROCESS_DEFAULT Enable text preprocessing by default

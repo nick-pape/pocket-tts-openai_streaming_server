@@ -36,6 +36,16 @@ class Config:
     LANGUAGE = os.environ.get('POCKET_TTS_LANGUAGE', None)
     QUANTIZE = os.environ.get('POCKET_TTS_QUANTIZE', 'false').lower() == 'true'
 
+    # Device: 'cpu' (default) or 'cuda'. 'cuda' falls back to CPU when no GPU is
+    # usable. int8 quantization is CPU-only, so QUANTIZE is ignored on CUDA.
+    DEVICE = os.environ.get('POCKET_TTS_DEVICE', 'cpu').strip().lower()
+    # Torch intra-op threads on CPU. 0 keeps pocket-tts's own default (1).
+    CPU_THREADS = int(os.environ.get('POCKET_TTS_CPU_THREADS', '0'))
+    # Optional file that overrides DEVICE. POST /v1/device writes it before the
+    # process restarts itself, so the switch survives that restart (and a container
+    # restart, when the file lives on a volume).
+    DEVICE_FILE = os.environ.get('POCKET_TTS_DEVICE_FILE', None)
+
     # Supported languages (pocket-tts v2.0.0 predefined model YAMLs)
     SUPPORTED_LANGUAGES = [
         'english',  # alias for english_2026-04 (default)
@@ -129,3 +139,15 @@ class Config:
     def get_static_folder(cls) -> str:
         """Get the static files folder path."""
         return str(cls.BASE_PATH / 'static')
+
+    @classmethod
+    def requested_device(cls) -> str:
+        """The device to run on: DEVICE_FILE's value if set and valid, else DEVICE."""
+        if cls.DEVICE_FILE:
+            try:
+                value = Path(cls.DEVICE_FILE).read_text().strip().lower()
+                if value in ('cpu', 'cuda'):
+                    return value
+            except OSError:
+                pass
+        return cls.DEVICE if cls.DEVICE in ('cpu', 'cuda') else 'cpu'
