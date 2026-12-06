@@ -199,7 +199,7 @@ def get_device():
         {
             'device': tts._device if tts.is_loaded else None,
             'requested': Config.requested_device(),
-            'switching': tts._loading,
+            'switching': bool(tts._loading or tts._switching),
             'switchable': bool(Config.DEVICE_FILE),
         }
     )
@@ -207,8 +207,8 @@ def get_device():
 
 @api.route('/v1/device', methods=['POST'])
 def post_device():
-    """Move the model to 'cpu' or 'cuda'. The server restarts itself (a few seconds),
-    after any stream in flight; requests in between get 503. 200 if already there."""
+    """Move the model to 'cpu' or 'cuda' in this process (well under a second, after any
+    stream in flight; requests in between wait). 202 while moving, 200 if already there."""
     data = request.json
     device = data.get('device') if isinstance(data, dict) else None
     if device not in ('cpu', 'cuda'):

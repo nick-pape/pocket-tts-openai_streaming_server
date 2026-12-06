@@ -30,17 +30,66 @@ def _ensure_pocket_tts():
             raise ImportError('pocket-tts not found. Install with: pip install pocket-tts') from exc
 
 
-def _to_device(obj, device: str):
-    """Move every tensor in a (nested) voice state to `device`."""
+def _to_device(obj, device: str, dtype=None):
+    """Move every tensor in a (nested) voice state to `device`; floating ones also to `dtype`."""
     import torch
 
     if isinstance(obj, torch.Tensor):
+        if dtype is not None and obj.is_floating_point():
+            return obj.to(device, dtype)
         return obj.to(device)
     if isinstance(obj, dict):
-        return {k: _to_device(v, device) for k, v in obj.items()}
+        return {k: _to_device(v, device, dtype) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
-        return type(obj)(_to_device(v, device) for v in obj)
+        return type(obj)(_to_device(v, device, dtype) for v in obj)
     return obj
+
+
+def _gpu_dtype():
+    """The torch dtype for CUDA weights (Config.GPU_DTYPE); float32 for anything unknown."""
+    import torch
+
+    dtype = {'bfloat16': torch.bfloat16, 'bf16': torch.bfloat16,
+             'float16': torch.float16, 'fp16': torch.float16}.get(Config.GPU_DTYPE)
+    if dtype is None and Config.GPU_DTYPE not in ('float32', 'fp32', ''):
+        logger.warning('Unknown POCKET_TTS_GPU_DTYPE %r; using float32', Config.GPU_DTYPE)
+    return dtype or torch.float32
+
+
+def _cast_in(module, args):
+    return tuple(
+        a.to(module.weight.dtype) if hasattr(a, 'is_floating_point') and a.is_floating_point() else a
+        for a in args
+    )
+
+
+def _float_out(module, args, out):
+    return out.float() if hasattr(out, 'is_floating_point') and out.is_floating_point() else out
+
+
+def _set_precision(model, dtype) -> None:
+    """Hold the Linear/Conv weights in `dtype` and keep everything else in float32.
+
+    pocket-tts runs in float32 throughout, so each such layer casts its input to its own
+    dtype and its output back to float32 (hooks, added once; no-ops in float32). The
+    attention input projections keep their output in `dtype`: the KV cache takes the
+    projection's dtype, so q, k and v must all be in it.
+    """
+    import torch
+
+    if not getattr(model, '_precision_hooks', False):
+        keep = {id(m.in_proj) for m in model.modules() if hasattr(m, 'in_proj') and hasattr(m, 'out_proj')}
+        for m in model.modules():
+            if isinstance(m, (torch.nn.Linear, torch.nn.Conv1d, torch.nn.ConvTranspose1d)):
+                m.register_forward_pre_hook(_cast_in)
+                if id(m) not in keep:
+                    m.register_forward_hook(_float_out)
+        model._precision_hooks = True
+    model.float()
+    if dtype != torch.float32:
+        for m in model.modules():
+            if isinstance(m, (torch.nn.Linear, torch.nn.Conv1d, torch.nn.ConvTranspose1d)):
+                m.to(dtype)
 
 
 def _usable_device(requested: str) -> str:
@@ -88,6 +137,7 @@ class TTSService:
         self.cache_dir: Path | None = Path(Config.VOICE_CACHE_DIR)
         # Resolved in load_model (needs torch); 'cpu' or 'cuda'.
         self._device = 'cpu'
+        self._switching = False  # an in-process device move is running (request_device)
 
     def _ensure_cache_dir(self) -> None:
         """Create the voice cache directory on first need. Tolerate read-only FS."""
@@ -119,7 +169,9 @@ class TTSService:
         # OSError) on serialization I/O failures, so we catch broadly. Keep
         # exc_info=True so unexpected failures stay diagnosable.
         try:
-            export_model_state(_to_device(state, 'cpu'), target)
+            import torch
+
+            export_model_state(_to_device(state, 'cpu', torch.float32), target)
             logger.info(f'Saved cloned voice state to {target}')
         except Exception:
             logger.warning(f'Could not save voice cache to {target}', exc_info=True)
@@ -194,6 +246,10 @@ class TTSService:
                 active = {'source': 'default', 'value': None, 'quantize': quantize}
 
             if device == 'cuda':
+                import torch
+
+                if _gpu_dtype() != torch.float32:  # cast first: no float32 copy on the GPU
+                    _set_precision(self.model, _gpu_dtype())
                 self.model = self.model.to('cuda')
             elif Config.CPU_THREADS > 0:
                 import torch
@@ -398,7 +454,7 @@ class TTSService:
                     state = self.model.get_state_for_audio_prompt(resolved_key)
 
                 # Cached states load on the CPU; keep each one where the model is.
-                state = _to_device(state, self._device)
+                state = _to_device(state, self._device, self._state_dtype())
                 if self._device == 'cuda':
                     import torch
 
@@ -516,6 +572,8 @@ class TTSService:
 
         with self._lock:
             t0 = time.time()
+            # A device switch may have run since the caller fetched this state.
+            voice_state = _to_device(voice_state, self._device, self._state_dtype())
             audio = self.model.generate_audio(voice_state, text)
             gen_time = time.time() - t0
 
@@ -531,15 +589,19 @@ class TTSService:
 
         logger.info(f'Starting streaming generation for {len(text)} chars')
         with self._lock:
+            voice_state = _to_device(voice_state, self._device, self._state_dtype())  # see generate_audio
             yield from self.model.generate_audio_stream(voice_state, text)
 
     def request_device(self, device: str) -> str:
-        """Switch to `device` ('cpu' or 'cuda') by restarting this process.
+        """Move the model and its cached voice states to `device` ('cpu' or 'cuda'), in this process.
 
-        Moving the model alone would leave the CUDA context (~300 MiB) on the GPU, so
-        the switch writes Config.DEVICE_FILE and re-executes the server. New requests
-        get 503 from now on; one already streaming finishes first (it holds _lock).
-        Returns 'unchanged', 'switching', or 'busy' (a reload is already running).
+        Measured on an RTX Pro 4500: ~70 ms to the GPU, ~250 ms back. Requests that arrive meanwhile
+        wait for it (they need _lock) instead of getting 503; a stream in flight finishes first.
+        On the CPU only the CUDA context (~300 MiB) stays on the GPU. The CPU path makes no CUDA
+        calls, so a GPU arbiter can free that as well by suspending this process with NVIDIA's
+        cuda-checkpoint (and must resume it before asking for 'cuda' again).
+        An int8-quantized model can't move to the GPU, so it still switches by restarting.
+        Returns 'unchanged', 'switching', or 'busy' (a reload or switch is already running).
         """
         import os
         import sys
@@ -550,24 +612,72 @@ class TTSService:
         if not Config.DEVICE_FILE:
             raise RuntimeError('POCKET_TTS_DEVICE_FILE is not set; device switching is disabled')
         with self._state_lock:
-            if self._loading:
+            if self._loading or self._switching:
                 return 'busy'
+            # Persist the choice so a restart (process or container) comes back on it.
             Path(Config.DEVICE_FILE).write_text(device + '\n')
-            # Compare with what a restart would give: 'cuda' without a usable GPU
-            # comes back on CPU, so restarting for it would loop.
-            if _usable_device(device) == self._device:
+            # 'cuda' without a usable GPU would stay on CPU anyway.
+            target = _usable_device(device)
+            if target == self._device:
                 return 'unchanged'
+            if not (self._active or {}).get('quantize'):
+                self._switching = True
+                threading.Thread(target=self._move_to, args=(target,), daemon=True).start()
+                return 'switching'
             self._loading = True
 
         def _restart():
             with self._lock:  # wait for the stream in flight, then replace the process
-                logger.info(f'Restarting on {device} (was {self._device})')
+                logger.info(f'Restarting on {device} (was {self._device}): int8 model')
                 for handler in logger.handlers:
                     handler.flush()
                 os.execv(sys.executable, [sys.executable, *sys.argv])
 
         threading.Timer(0.2, _restart).start()  # let the 202 go out first
         return 'switching'
+
+    def _move_to(self, device: str) -> None:
+        """The in-process switch (see request_device). Puts everything back if it fails."""
+        previous = self._device
+        try:
+            with self._lock:
+                t0 = time.time()
+                try:
+                    self._place(device)
+                except Exception:
+                    logger.exception(f'Moving the model to {device} failed; staying on {previous}')
+                    self._place(previous)
+                    return
+                logger.info(f'Moved to {device} (was {previous}) in {time.time() - t0:.2f}s')
+        finally:
+            with self._state_lock:
+                self._switching = False
+
+    def _state_dtype(self):
+        """Voice states follow the attention dtype: Config.GPU_DTYPE on CUDA, else float32."""
+        import torch
+
+        return _gpu_dtype() if self._device == 'cuda' else torch.float32
+
+    def _place(self, device: str) -> None:
+        import torch
+
+        # Cast on the CPU side of the move, so no float32 copy lands on the GPU.
+        if device == 'cuda' and _gpu_dtype() != torch.float32:
+            _set_precision(self.model, _gpu_dtype())
+            self.model = self.model.to(device)
+        else:
+            self.model = self.model.to(device)
+            if getattr(self.model, '_precision_hooks', False):
+                self.model.float()
+        self._device = device
+        for key, state in list(self.voice_cache.items()):
+            self.voice_cache[key] = _to_device(state, device, self._state_dtype())
+        if device == 'cpu':
+            if torch.cuda.is_initialized():
+                torch.cuda.empty_cache()  # hand the freed weights back to the driver
+            if Config.CPU_THREADS > 0:
+                torch.set_num_threads(Config.CPU_THREADS)
 
     def list_voices(self) -> list[dict]:
         """List built-in voices and custom voices (one entry per stem)."""
