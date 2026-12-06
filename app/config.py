@@ -41,6 +41,11 @@ class Config:
     DEVICE = os.environ.get('POCKET_TTS_DEVICE', 'cpu').strip().lower()
     # Torch intra-op threads on CPU. 0 keeps pocket-tts's own default (1).
     CPU_THREADS = int(os.environ.get('POCKET_TTS_CPU_THREADS', '0'))
+    # Weight precision on CUDA: float32 (default) or bfloat16 / float16. Half precision
+    # holds the Linear/Conv weights and attention (KV cache included) in that dtype and
+    # the rest in float32: ~260 MiB less VRAM for ~20 % less speed (RTX Pro 4500). The
+    # CPU always runs float32.
+    GPU_DTYPE = os.environ.get('POCKET_TTS_GPU_DTYPE', 'float32').strip().lower()
     # Optional file that overrides DEVICE. POST /v1/device writes it, so the device
     # chosen there survives a restart (process or container, when the file lives on a
     # volume).

@@ -30,17 +30,66 @@ def _ensure_pocket_tts():
             raise ImportError('pocket-tts not found. Install with: pip install pocket-tts') from exc
 
 
-def _to_device(obj, device: str):
-    """Move every tensor in a (nested) voice state to `device`."""
+def _to_device(obj, device: str, dtype=None):
+    """Move every tensor in a (nested) voice state to `device`; floating ones also to `dtype`."""
     import torch
 
     if isinstance(obj, torch.Tensor):
+        if dtype is not None and obj.is_floating_point():
+            return obj.to(device, dtype)
         return obj.to(device)
     if isinstance(obj, dict):
-        return {k: _to_device(v, device) for k, v in obj.items()}
+        return {k: _to_device(v, device, dtype) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
-        return type(obj)(_to_device(v, device) for v in obj)
+        return type(obj)(_to_device(v, device, dtype) for v in obj)
     return obj
+
+
+def _gpu_dtype():
+    """The torch dtype for CUDA weights (Config.GPU_DTYPE); float32 for anything unknown."""
+    import torch
+
+    dtype = {'bfloat16': torch.bfloat16, 'bf16': torch.bfloat16,
+             'float16': torch.float16, 'fp16': torch.float16}.get(Config.GPU_DTYPE)
+    if dtype is None and Config.GPU_DTYPE not in ('float32', 'fp32', ''):
+        logger.warning('Unknown POCKET_TTS_GPU_DTYPE %r; using float32', Config.GPU_DTYPE)
+    return dtype or torch.float32
+
+
+def _cast_in(module, args):
+    return tuple(
+        a.to(module.weight.dtype) if hasattr(a, 'is_floating_point') and a.is_floating_point() else a
+        for a in args
+    )
+
+
+def _float_out(module, args, out):
+    return out.float() if hasattr(out, 'is_floating_point') and out.is_floating_point() else out
+
+
+def _set_precision(model, dtype) -> None:
+    """Hold the Linear/Conv weights in `dtype` and keep everything else in float32.
+
+    pocket-tts runs in float32 throughout, so each such layer casts its input to its own
+    dtype and its output back to float32 (hooks, added once; no-ops in float32). The
+    attention input projections keep their output in `dtype`: the KV cache takes the
+    projection's dtype, so q, k and v must all be in it.
+    """
+    import torch
+
+    if not getattr(model, '_precision_hooks', False):
+        keep = {id(m.in_proj) for m in model.modules() if hasattr(m, 'in_proj') and hasattr(m, 'out_proj')}
+        for m in model.modules():
+            if isinstance(m, (torch.nn.Linear, torch.nn.Conv1d, torch.nn.ConvTranspose1d)):
+                m.register_forward_pre_hook(_cast_in)
+                if id(m) not in keep:
+                    m.register_forward_hook(_float_out)
+        model._precision_hooks = True
+    model.float()
+    if dtype != torch.float32:
+        for m in model.modules():
+            if isinstance(m, (torch.nn.Linear, torch.nn.Conv1d, torch.nn.ConvTranspose1d)):
+                m.to(dtype)
 
 
 def _usable_device(requested: str) -> str:
@@ -120,7 +169,9 @@ class TTSService:
         # OSError) on serialization I/O failures, so we catch broadly. Keep
         # exc_info=True so unexpected failures stay diagnosable.
         try:
-            export_model_state(_to_device(state, 'cpu'), target)
+            import torch
+
+            export_model_state(_to_device(state, 'cpu', torch.float32), target)
             logger.info(f'Saved cloned voice state to {target}')
         except Exception:
             logger.warning(f'Could not save voice cache to {target}', exc_info=True)
@@ -195,6 +246,10 @@ class TTSService:
                 active = {'source': 'default', 'value': None, 'quantize': quantize}
 
             if device == 'cuda':
+                import torch
+
+                if _gpu_dtype() != torch.float32:  # cast first: no float32 copy on the GPU
+                    _set_precision(self.model, _gpu_dtype())
                 self.model = self.model.to('cuda')
             elif Config.CPU_THREADS > 0:
                 import torch
@@ -399,7 +454,7 @@ class TTSService:
                     state = self.model.get_state_for_audio_prompt(resolved_key)
 
                 # Cached states load on the CPU; keep each one where the model is.
-                state = _to_device(state, self._device)
+                state = _to_device(state, self._device, self._state_dtype())
                 if self._device == 'cuda':
                     import torch
 
@@ -518,7 +573,7 @@ class TTSService:
         with self._lock:
             t0 = time.time()
             # A device switch may have run since the caller fetched this state.
-            voice_state = _to_device(voice_state, self._device)
+            voice_state = _to_device(voice_state, self._device, self._state_dtype())
             audio = self.model.generate_audio(voice_state, text)
             gen_time = time.time() - t0
 
@@ -534,7 +589,7 @@ class TTSService:
 
         logger.info(f'Starting streaming generation for {len(text)} chars')
         with self._lock:
-            voice_state = _to_device(voice_state, self._device)  # see generate_audio
+            voice_state = _to_device(voice_state, self._device, self._state_dtype())  # see generate_audio
             yield from self.model.generate_audio_stream(voice_state, text)
 
     def request_device(self, device: str) -> str:
@@ -598,13 +653,26 @@ class TTSService:
             with self._state_lock:
                 self._switching = False
 
+    def _state_dtype(self):
+        """Voice states follow the attention dtype: Config.GPU_DTYPE on CUDA, else float32."""
+        import torch
+
+        return _gpu_dtype() if self._device == 'cuda' else torch.float32
+
     def _place(self, device: str) -> None:
         import torch
 
-        self.model = self.model.to(device)
-        for key, state in list(self.voice_cache.items()):
-            self.voice_cache[key] = _to_device(state, device)
+        # Cast on the CPU side of the move, so no float32 copy lands on the GPU.
+        if device == 'cuda' and _gpu_dtype() != torch.float32:
+            _set_precision(self.model, _gpu_dtype())
+            self.model = self.model.to(device)
+        else:
+            self.model = self.model.to(device)
+            if getattr(self.model, '_precision_hooks', False):
+                self.model.float()
         self._device = device
+        for key, state in list(self.voice_cache.items()):
+            self.voice_cache[key] = _to_device(state, device, self._state_dtype())
         if device == 'cpu':
             if torch.cuda.is_initialized():
                 torch.cuda.empty_cache()  # hand the freed weights back to the driver
