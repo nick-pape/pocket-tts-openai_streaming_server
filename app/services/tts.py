@@ -88,6 +88,7 @@ class TTSService:
         self.cache_dir: Path | None = Path(Config.VOICE_CACHE_DIR)
         # Resolved in load_model (needs torch); 'cpu' or 'cuda'.
         self._device = 'cpu'
+        self._switching = False  # an in-process device move is running (request_device)
 
     def _ensure_cache_dir(self) -> None:
         """Create the voice cache directory on first need. Tolerate read-only FS."""
@@ -516,6 +517,8 @@ class TTSService:
 
         with self._lock:
             t0 = time.time()
+            # A device switch may have run since the caller fetched this state.
+            voice_state = _to_device(voice_state, self._device)
             audio = self.model.generate_audio(voice_state, text)
             gen_time = time.time() - t0
 
@@ -531,15 +534,19 @@ class TTSService:
 
         logger.info(f'Starting streaming generation for {len(text)} chars')
         with self._lock:
+            voice_state = _to_device(voice_state, self._device)  # see generate_audio
             yield from self.model.generate_audio_stream(voice_state, text)
 
     def request_device(self, device: str) -> str:
-        """Switch to `device` ('cpu' or 'cuda') by restarting this process.
+        """Move the model and its cached voice states to `device` ('cpu' or 'cuda'), in this process.
 
-        Moving the model alone would leave the CUDA context (~300 MiB) on the GPU, so
-        the switch writes Config.DEVICE_FILE and re-executes the server. New requests
-        get 503 from now on; one already streaming finishes first (it holds _lock).
-        Returns 'unchanged', 'switching', or 'busy' (a reload is already running).
+        Measured on an RTX Pro 4500: ~70 ms to the GPU, ~250 ms back. Requests that arrive meanwhile
+        wait for it (they need _lock) instead of getting 503; a stream in flight finishes first.
+        On the CPU only the CUDA context (~300 MiB) stays on the GPU. The CPU path makes no CUDA
+        calls, so a GPU arbiter can free that as well by suspending this process with NVIDIA's
+        cuda-checkpoint (and must resume it before asking for 'cuda' again).
+        An int8-quantized model can't move to the GPU, so it still switches by restarting.
+        Returns 'unchanged', 'switching', or 'busy' (a reload or switch is already running).
         """
         import os
         import sys
@@ -550,24 +557,59 @@ class TTSService:
         if not Config.DEVICE_FILE:
             raise RuntimeError('POCKET_TTS_DEVICE_FILE is not set; device switching is disabled')
         with self._state_lock:
-            if self._loading:
+            if self._loading or self._switching:
                 return 'busy'
+            # Persist the choice so a restart (process or container) comes back on it.
             Path(Config.DEVICE_FILE).write_text(device + '\n')
-            # Compare with what a restart would give: 'cuda' without a usable GPU
-            # comes back on CPU, so restarting for it would loop.
-            if _usable_device(device) == self._device:
+            # 'cuda' without a usable GPU would stay on CPU anyway.
+            target = _usable_device(device)
+            if target == self._device:
                 return 'unchanged'
+            if not (self._active or {}).get('quantize'):
+                self._switching = True
+                threading.Thread(target=self._move_to, args=(target,), daemon=True).start()
+                return 'switching'
             self._loading = True
 
         def _restart():
             with self._lock:  # wait for the stream in flight, then replace the process
-                logger.info(f'Restarting on {device} (was {self._device})')
+                logger.info(f'Restarting on {device} (was {self._device}): int8 model')
                 for handler in logger.handlers:
                     handler.flush()
                 os.execv(sys.executable, [sys.executable, *sys.argv])
 
         threading.Timer(0.2, _restart).start()  # let the 202 go out first
         return 'switching'
+
+    def _move_to(self, device: str) -> None:
+        """The in-process switch (see request_device). Puts everything back if it fails."""
+        previous = self._device
+        try:
+            with self._lock:
+                t0 = time.time()
+                try:
+                    self._place(device)
+                except Exception:
+                    logger.exception(f'Moving the model to {device} failed; staying on {previous}')
+                    self._place(previous)
+                    return
+                logger.info(f'Moved to {device} (was {previous}) in {time.time() - t0:.2f}s')
+        finally:
+            with self._state_lock:
+                self._switching = False
+
+    def _place(self, device: str) -> None:
+        import torch
+
+        self.model = self.model.to(device)
+        for key, state in list(self.voice_cache.items()):
+            self.voice_cache[key] = _to_device(state, device)
+        self._device = device
+        if device == 'cpu':
+            if torch.cuda.is_initialized():
+                torch.cuda.empty_cache()  # hand the freed weights back to the driver
+            if Config.CPU_THREADS > 0:
+                torch.set_num_threads(Config.CPU_THREADS)
 
     def list_voices(self) -> list[dict]:
         """List built-in voices and custom voices (one entry per stem)."""

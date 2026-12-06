@@ -41,9 +41,9 @@ class Config:
     DEVICE = os.environ.get('POCKET_TTS_DEVICE', 'cpu').strip().lower()
     # Torch intra-op threads on CPU. 0 keeps pocket-tts's own default (1).
     CPU_THREADS = int(os.environ.get('POCKET_TTS_CPU_THREADS', '0'))
-    # Optional file that overrides DEVICE. POST /v1/device writes it before the
-    # process restarts itself, so the switch survives that restart (and a container
-    # restart, when the file lives on a volume).
+    # Optional file that overrides DEVICE. POST /v1/device writes it, so the device
+    # chosen there survives a restart (process or container, when the file lives on a
+    # volume).
     DEVICE_FILE = os.environ.get('POCKET_TTS_DEVICE_FILE', None)
 
     # Supported languages (pocket-tts v2.0.0 predefined model YAMLs)

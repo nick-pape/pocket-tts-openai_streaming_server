@@ -1,4 +1,4 @@
-"""Tests for running on CUDA and switching device by restart."""
+"""Tests for running on CUDA and switching device at runtime."""
 
 from unittest.mock import MagicMock, patch
 
@@ -73,19 +73,78 @@ def test_to_device_walks_nested_state():
     assert torch.equal(out['a']['k'], torch.zeros(2)) and out['b'][1] == 3 and out['c'] == 'x'
 
 
-def test_switch_writes_file_and_restarts(device_file):
+def test_switch_moves_model_and_voices_in_process(device_file):
     service = TTSService()
     service._device = 'cpu'
-    with patch('torch.cuda.is_available', return_value=True), patch('threading.Timer') as timer:
+    service.model = MagicMock()
+    service.model.to.return_value = service.model
+    service.voice_cache['v'] = {'k': torch.zeros(2)}
+    with patch('torch.cuda.is_available', return_value=True), patch('threading.Thread') as thread:
         assert service.request_device('cuda') == 'switching'
     assert device_file.read_text().strip() == 'cuda'
+    assert service._switching is True and service._loading is False
+    target = thread.call_args.kwargs['target']
+    with patch('app.services.tts._to_device', side_effect=lambda s, d: ('moved', d)):
+        target(*thread.call_args.kwargs['args'])
+    service.model.to.assert_called_once_with('cuda')
+    assert service.voice_cache['v'] == ('moved', 'cuda')
+    assert service._device == 'cuda' and service._switching is False
+
+
+def test_switch_to_cpu_frees_cuda_cache_and_sets_threads(device_file, monkeypatch):
+    monkeypatch.setattr(Config, 'CPU_THREADS', 4)
+    service = TTSService()
+    service._device = 'cuda'
+    service.model = MagicMock()
+    service.model.to.return_value = service.model
+    with (
+        patch('torch.cuda.is_initialized', return_value=True),
+        patch('torch.cuda.empty_cache') as empty,
+        patch('torch.set_num_threads') as threads,
+    ):
+        service._move_to('cpu')
+    empty.assert_called_once()
+    threads.assert_called_once_with(4)
+    assert service._device == 'cpu'
+
+
+def test_failed_switch_stays_on_previous_device(device_file):
+    service = TTSService()
+    service._device = 'cpu'
+    service.model = MagicMock()
+    service.model.to.side_effect = [RuntimeError('CUDA out of memory'), service.model]
+    service._move_to('cuda')
+    assert [c.args[0] for c in service.model.to.call_args_list] == ['cuda', 'cpu']
+    assert service._device == 'cpu' and service._switching is False
+
+
+def test_switch_refused_while_switching(device_file):
+    service = TTSService()
+    service._switching = True
+    assert service.request_device('cuda') == 'busy'
+
+
+def test_quantized_model_switches_by_restart(device_file):
+    service = TTSService()
+    service._device = 'cpu'
+    service._active = {'source': 'language', 'value': 'english', 'quantize': True}
+    with patch('torch.cuda.is_available', return_value=True), patch('threading.Timer') as timer:
+        assert service.request_device('cuda') == 'switching'
     assert service._loading is True
-    timer.return_value.start.assert_called_once()
-    # The restart waits for the generation lock, then re-execs.
     restart = timer.call_args[0][1]
     with patch('os.execv') as execv:
         restart()
     execv.assert_called_once()
+
+
+def test_generation_moves_a_stale_voice_state(device_file):
+    service = TTSService()
+    service._device = 'cpu'
+    service._model_loaded = True
+    service.model = MagicMock()
+    with patch('app.services.tts._to_device', side_effect=lambda s, d: ('moved', d)):
+        service.generate_audio({'k': 1}, 'hi')
+    service.model.generate_audio.assert_called_once_with(('moved', 'cpu'), 'hi')
 
 
 def test_switch_to_current_device_is_a_noop(device_file):
@@ -130,6 +189,7 @@ def svc():
     service.is_loaded = True
     service._device = 'cpu'
     service._loading = False
+    service._switching = False
     tts_module._tts_service = service
     yield service
     tts_module._tts_service = None
