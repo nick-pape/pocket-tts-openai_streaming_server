@@ -8,24 +8,22 @@ from pathlib import Path
 
 from app.config import Config
 from app.logging_config import get_logger
+from app.services.voice_cache import save_voice_state
 
 logger = get_logger('tts')
 
 # Lazy import pocket_tts to allow for better error handling
 TTSModel = None
-export_model_state = None
 
 
 def _ensure_pocket_tts():
     """Ensure pocket-tts is imported."""
-    global TTSModel, export_model_state
+    global TTSModel
     if TTSModel is None:
         try:
             from pocket_tts import TTSModel as _TTSModel
-            from pocket_tts.models.tts_model import export_model_state as _export_state
 
             TTSModel = _TTSModel
-            export_model_state = _export_state
         except ImportError as exc:
             raise ImportError('pocket-tts not found. Install with: pip install pocket-tts') from exc
 
@@ -171,7 +169,7 @@ class TTSService:
         try:
             import torch
 
-            export_model_state(_to_device(state, 'cpu', torch.float32), target)
+            save_voice_state(_to_device(state, 'cpu', torch.float32), target)
             logger.info(f'Saved cloned voice state to {target}')
         except Exception:
             logger.warning(f'Could not save voice cache to {target}', exc_info=True)
@@ -382,7 +380,8 @@ class TTSService:
 
         When the resolved path is raw audio, encode it against the active model
         and persist the result as <stem>.<active_tag>.safetensors in cache_dir.
-        If a tagged cache exists but its source audio is newer, regenerate.
+        If a tagged cache exists but its source audio is newer, or another pocket-tts
+        version encoded it, regenerate (see voice_cache.cache_is_stale).
 
         Pocket-tts v2 `TTSModel` is not thread-safe, so model invocations are
         serialized under `self._lock` (the same lock that protects generation

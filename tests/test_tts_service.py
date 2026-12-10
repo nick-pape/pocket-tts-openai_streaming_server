@@ -271,7 +271,7 @@ def test_get_voice_state_saves_clone_to_cache(_ensure, tmp_path, monkeypatch, mo
         MockModel.load_model.return_value = mock_tts_model
         service.load_model(language='english', quantize=False)
 
-    with patch('app.services.tts.export_model_state') as mock_export:
+    with patch('app.services.tts.save_voice_state') as mock_export:
         state = service.get_voice_state('emma')
 
     assert state == {'fake': 'state'}
@@ -279,7 +279,7 @@ def test_get_voice_state_saves_clone_to_cache(_ensure, tmp_path, monkeypatch, mo
     # Called with state and expected cache path
     args = mock_export.call_args.args
     assert args[0] == {'fake': 'state'}
-    assert str(args[1]).endswith('emma.english_2026-04.safetensors')
+    assert str(args[1]).endswith('emma.english_2026-10.safetensors')
     assert (cache).is_dir()
 
 
@@ -308,7 +308,7 @@ def test_get_voice_state_saves_clone_under_custom_model_path(
             quantize=False,
         )
 
-    with patch('app.services.tts.export_model_state') as mock_export:
+    with patch('app.services.tts.save_voice_state') as mock_export:
         state = service.get_voice_state('Aadi')
 
     assert state == {'fake': 'state'}
@@ -346,7 +346,7 @@ def test_get_voice_state_tolerates_safetensor_serialize_error(
         MockModel.load_model.return_value = mock_tts_model
         service.load_model(language='english', quantize=False)
 
-    with patch('app.services.tts.export_model_state') as mock_export:
+    with patch('app.services.tts.save_voice_state') as mock_export:
         mock_export.side_effect = SafetensorError('I/O error: simulated failure')
         # Must NOT raise — caching is best-effort.
         state = service.get_voice_state('emma')
@@ -377,7 +377,7 @@ def test_save_cloned_state_failure_logs_traceback(
         MockModel.load_model.return_value = mock_tts_model
         service.load_model(language='english', quantize=False)
 
-    with patch('app.services.tts.export_model_state') as mock_export:
+    with patch('app.services.tts.save_voice_state') as mock_export:
         mock_export.side_effect = SafetensorError('I/O error: simulated failure')
         with caplog.at_level(logging.WARNING, logger='PocketTTS.tts'):
             service.get_voice_state('emma')
@@ -399,7 +399,7 @@ def test_get_voice_state_regenerates_when_source_newer(
     voices.mkdir()
     cache = tmp_path / 'voice_cache'
     cache.mkdir()
-    stale = cache / 'emma.english_2026-04.safetensors'
+    stale = cache / 'emma.english_2026-10.safetensors'
     stale.write_bytes(b'old')
     os.utime(stale, (time.time() - 100, time.time() - 100))
     (voices / 'emma.wav').write_bytes(b'new-audio')  # mtime = now
@@ -412,7 +412,7 @@ def test_get_voice_state_regenerates_when_source_newer(
         MockModel.load_model.return_value = mock_tts_model
         service.load_model(language='english', quantize=False)
 
-    with patch('app.services.tts.export_model_state') as mock_export:
+    with patch('app.services.tts.save_voice_state') as mock_export:
         state = service.get_voice_state('emma')
 
     assert state == {'fresh': 'state'}
@@ -436,7 +436,7 @@ def test_get_voice_state_stem_with_dot_regenerates_correctly(
     voices.mkdir()
     cache = tmp_path / 'voice_cache'
     cache.mkdir()
-    stale = cache / 'John.Doe.english_2026-04.safetensors'
+    stale = cache / 'John.Doe.english_2026-10.safetensors'
     stale.write_bytes(b'old')
     os.utime(stale, (time.time() - 100, time.time() - 100))
     (voices / 'John.Doe.wav').write_bytes(b'new-audio')
@@ -449,11 +449,51 @@ def test_get_voice_state_stem_with_dot_regenerates_correctly(
         MockModel.load_model.return_value = mock_tts_model
         service.load_model(language='english', quantize=False)
 
-    with patch('app.services.tts.export_model_state'):
+    with patch('app.services.tts.save_voice_state'):
         service.get_voice_state('John.Doe')
 
     call_arg = mock_tts_model.get_state_for_audio_prompt.call_args.args[0]
     assert str(call_arg).endswith('John.Doe.wav')
+
+
+@patch('app.services.tts._ensure_pocket_tts')
+def test_get_voice_state_reencodes_unstamped_cache_with_older_audio(
+    _ensure, tmp_path, monkeypatch, mock_tts_model
+):
+    """After the pocket-tts 4 upgrade, a 3.x cache is newer than its audio (mtime says
+    fresh) but unstamped: it must be re-encoded from the audio, and one without audio
+    must still be served as cached."""
+    import os
+    import time
+
+    voices = tmp_path / 'voices'
+    voices.mkdir()
+    cache = tmp_path / 'voice_cache'
+    cache.mkdir()
+    (voices / 'emma.wav').write_bytes(b'audio')
+    os.utime(voices / 'emma.wav', (time.time() - 100, time.time() - 100))
+    (cache / 'emma.english_2026-04.safetensors').write_bytes(b'3.x state')
+    (cache / 'orphan.english_2026-04.safetensors').write_bytes(b'3.x state')
+    monkeypatch.setattr('app.config.Config.VOICE_CACHE_DIR', str(cache))
+
+    service = TTSService()
+    service.set_voices_dir(str(voices))
+    mock_tts_model.get_state_for_audio_prompt.return_value = {'fresh': 'state'}
+    with patch('app.services.tts.TTSModel') as MockModel:
+        MockModel.load_model.return_value = mock_tts_model
+        service.load_model(language='english_2026-04', quantize=False)
+
+    with patch('app.services.tts.save_voice_state') as mock_save:
+        service.get_voice_state('emma')
+        assert str(mock_tts_model.get_state_for_audio_prompt.call_args.args[0]).endswith('emma.wav')
+        assert str(mock_save.call_args.args[1]).endswith('emma.english_2026-04.safetensors')
+
+        mock_save.reset_mock()
+        service.get_voice_state('orphan')
+        assert str(mock_tts_model.get_state_for_audio_prompt.call_args.args[0]).endswith(
+            'orphan.english_2026-04.safetensors'
+        )
+        mock_save.assert_not_called()
 
 
 @patch('app.services.tts._ensure_pocket_tts')
@@ -464,7 +504,7 @@ def test_list_voices_collapses_per_stem(_ensure, tmp_path, monkeypatch, mock_tts
     cache.mkdir()
     (voices / 'emma.wav').write_bytes(b'a')
     (voices / 'emma.safetensors').write_bytes(b'a')
-    (cache / 'emma.english_2026-04.safetensors').write_bytes(b'a')
+    (cache / 'emma.english_2026-10.safetensors').write_bytes(b'a')
     (cache / 'emma.german_24l.safetensors').write_bytes(b'a')
     (voices / 'morgan.mp3').write_bytes(b'a')
     monkeypatch.setattr('app.config.Config.VOICE_CACHE_DIR', str(cache))

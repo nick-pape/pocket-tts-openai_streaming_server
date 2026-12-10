@@ -9,7 +9,7 @@ version = "2.5.4"
 dependencies = [
   "flask>=3.0.0",
   "waitress>=3.0.0",
-  "pocket-tts>=2.0.0",
+  "pocket-tts==4.0.1",
   "torch>=2.0.0,<=2.8.0",
   "torchaudio>=2.0.0,<=2.8.0",
   "torchao==0.13.0",

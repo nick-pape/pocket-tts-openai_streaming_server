@@ -5,6 +5,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from app import create_app
+from app.config import Config
 
 
 @pytest.fixture
@@ -48,7 +49,7 @@ def test_get_model_returns_active_state(client, mock_tts_service):
     assert body['loading'] is False
     assert body['model_path_locked'] is False
     assert 'english' in body['available_languages']
-    assert len(body['available_languages']) == 12
+    assert body['available_languages'] == list(Config.SUPPORTED_LANGUAGES)
     assert 'server_version' in body
     assert 'pocket_tts_version' in body
 
