@@ -137,10 +137,42 @@ def list_voice_stems(
     return sorted(stems)
 
 
+# Header key naming the pocket-tts version that encoded a cached state. pocket-tts
+# loads a cached state verbatim, so a state encoded by another version misses that
+# version's prompt handling (4.0 makes every prompt end on a pause).
+ENCODER_KEY = 'pocket_tts'
+
+
+def save_voice_state(state: dict, target: Path) -> None:
+    """Write a voice state like pocket-tts's export_model_state, stamped with ENCODER_KEY."""
+    from safetensors.torch import save_file
+
+    from app.services.versions import get_versions
+
+    flat = {f'{module}/{key}': t for module, ts in state.items() for key, t in ts.items()}
+    save_file(flat, str(target), metadata={ENCODER_KEY: get_versions()['pocket_tts']})
+
+
+def cache_encoder(cache_path: Path) -> str | None:
+    """The pocket-tts version stamped in a cached state; None if unstamped or unreadable."""
+    from safetensors import safe_open
+
+    try:
+        with safe_open(str(cache_path), framework='numpy') as f:
+            return (f.metadata() or {}).get(ENCODER_KEY)
+    except Exception:
+        return None
+
+
 def cache_is_stale(cache_path: Path, source_path: Path) -> bool:
-    """True when `source_path` exists and is newer than `cache_path`."""
+    """True when `source_path` exists and the cache is older than it or was encoded by
+    another pocket-tts version (or is unstamped). Without source audio it never is."""
     if not source_path.exists():
         return False
     if not cache_path.exists():
         return False
-    return source_path.stat().st_mtime > cache_path.stat().st_mtime
+    if source_path.stat().st_mtime > cache_path.stat().st_mtime:
+        return True
+    from app.services.versions import get_versions
+
+    return cache_encoder(cache_path) != get_versions()['pocket_tts']

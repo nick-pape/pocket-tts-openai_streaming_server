@@ -51,12 +51,27 @@ class Config:
     # volume).
     DEVICE_FILE = os.environ.get('POCKET_TTS_DEVICE_FILE', None)
 
-    # Supported languages (pocket-tts v2.0.0 predefined model YAMLs)
+    # Supported languages: the predefined model YAMLs of pocket-tts 4.0.1
     SUPPORTED_LANGUAGES = [
-        'english',  # alias for english_2026-04 (default)
+        'dutch',
+        'dutch_24l',
+        'english',  # alias for english_2026-10 (the default since pocket-tts 4.0)
+        'english_18m_2026-10',
+        'english_18m_refl_2026-10',
         'english_2026-01',
         'english_2026-04',
-        'french_24l',  # no bare `french` — upstream raises
+        'english_2026-04_24l',
+        'english_2026-09',
+        'english_2026-09_2',
+        'english_2026-09_24l',
+        'english_2026-10',
+        'english_2m_2026-10',
+        'english_2m_refl_2026-10',
+        'english_7m_2026-10',
+        'english_7m_refl_2026-10',
+        'english_drifting_26-09',
+        'french',
+        'french_24l',
         'german',
         'german_24l',
         'italian',
@@ -67,10 +82,10 @@ class Config:
         'spanish_24l',
     ]
 
-    # Canonicalize equivalent model IDs so tagged caches dedupe.
+    # Canonicalize equivalent model IDs so tagged caches dedupe. Only true aliases
+    # (same weights) belong here: a cached voice state only fits the model that made it.
     LEGACY_MODEL_ALIASES = {
-        'english': 'english_2026-04',
-        'english_2026-01': 'english_2026-04',
+        'english': 'english_2026-10',
     }
 
     # Writable voice cache dir for tagged .safetensors clones.
