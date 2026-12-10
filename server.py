@@ -45,8 +45,10 @@ Environment Variables:
     POCKET_TTS_QUANTIZE     Enable int8 quantization (default: false; CPU only)
     POCKET_TTS_DEVICE       cpu (default) or cuda; cuda falls back to CPU without a GPU
     POCKET_TTS_CPU_THREADS  Torch threads on CPU (default: pocket-tts's 1)
+    POCKET_TTS_GPU_DTYPE    Weights on CUDA: float32 (default), bfloat16 or float16
     POCKET_TTS_DEVICE_FILE  Enables POST /v1/device; holds the device chosen there
     POCKET_TTS_VOICES_DIR   Path to voices directory
+    POCKET_TTS_VOICE_CACHE_DIR Writable cache of cloned voice states (default: ./voice_cache)
     POCKET_TTS_STREAM_DEFAULT Enable streaming by default
     POCKET_TTS_TEXT_PREPROCESS_DEFAULT Enable text preprocessing by default
     POCKET_TTS_LOG_DIR      Log directory path
@@ -90,7 +92,7 @@ Environment Variables:
         type=str,
         default=Config.LANGUAGE,
         dest='language',
-        help='Model language (e.g., english, french_24l, german_24l, portuguese, italian, spanish_24l). Incompatible with --model-path.',
+        help='Model language, one of Config.SUPPORTED_LANGUAGES (e.g., english, english_2026-04, french_24l). Incompatible with --model-path.',
     )
     parser.add_argument(
         '--quantize',

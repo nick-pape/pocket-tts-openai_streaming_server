@@ -280,6 +280,7 @@ def test_get_voice_state_saves_clone_to_cache(_ensure, tmp_path, monkeypatch, mo
     args = mock_export.call_args.args
     assert args[0] == {'fake': 'state'}
     assert str(args[1]).endswith('emma.english_2026-10.safetensors')
+    assert mock_export.call_args.kwargs['source'] == voices / 'emma.wav'
     assert (cache).is_dir()
 
 
@@ -389,20 +390,24 @@ def test_save_cloned_state_failure_logs_traceback(
 
 
 @patch('app.services.tts._ensure_pocket_tts')
-def test_get_voice_state_regenerates_when_source_newer(
+def test_get_voice_state_regenerates_when_source_changed(
     _ensure, tmp_path, monkeypatch, mock_tts_model
 ):
-    import os
-    import time
+    import torch
+
+    from app.services.voice_cache import save_voice_state
 
     voices = tmp_path / 'voices'
     voices.mkdir()
     cache = tmp_path / 'voice_cache'
     cache.mkdir()
-    stale = cache / 'emma.english_2026-10.safetensors'
-    stale.write_bytes(b'old')
-    os.utime(stale, (time.time() - 100, time.time() - 100))
-    (voices / 'emma.wav').write_bytes(b'new-audio')  # mtime = now
+    (voices / 'emma.wav').write_bytes(b'old-audio')
+    save_voice_state(
+        {'m': {'x': torch.zeros(1)}},
+        cache / 'emma.english_2026-10.safetensors',
+        source=voices / 'emma.wav',
+    )
+    (voices / 'emma.wav').write_bytes(b'new-audio')
     monkeypatch.setattr('app.config.Config.VOICE_CACHE_DIR', str(cache))
 
     service = TTSService()
@@ -429,16 +434,11 @@ def test_get_voice_state_stem_with_dot_regenerates_correctly(
     """A voice stem containing dots (e.g. 'John.Doe') must be parsed via the
     known_model_tags helper so the staleness check finds the right source
     file. Naive split('.', 1)[0] would yield 'John' and miss 'John.Doe.wav'."""
-    import os
-    import time
-
     voices = tmp_path / 'voices'
     voices.mkdir()
     cache = tmp_path / 'voice_cache'
     cache.mkdir()
-    stale = cache / 'John.Doe.english_2026-10.safetensors'
-    stale.write_bytes(b'old')
-    os.utime(stale, (time.time() - 100, time.time() - 100))
+    (cache / 'John.Doe.english_2026-10.safetensors').write_bytes(b'old')  # unstamped: stale
     (voices / 'John.Doe.wav').write_bytes(b'new-audio')
     monkeypatch.setattr('app.config.Config.VOICE_CACHE_DIR', str(cache))
 
@@ -457,21 +457,18 @@ def test_get_voice_state_stem_with_dot_regenerates_correctly(
 
 
 @patch('app.services.tts._ensure_pocket_tts')
-def test_get_voice_state_reencodes_unstamped_cache_with_older_audio(
-    _ensure, tmp_path, monkeypatch, mock_tts_model
+def test_get_voice_state_reencodes_unstamped_cache(
+    _ensure, tmp_path, monkeypatch, mock_tts_model, caplog
 ):
-    """After the pocket-tts 4 upgrade, a 3.x cache is newer than its audio (mtime says
-    fresh) but unstamped: it must be re-encoded from the audio, and one without audio
-    must still be served as cached."""
-    import os
-    import time
+    """A 3.x cache is unstamped: it must be re-encoded from its audio, and one without
+    audio must still be served as cached, with a warning."""
+    import logging
 
     voices = tmp_path / 'voices'
     voices.mkdir()
     cache = tmp_path / 'voice_cache'
     cache.mkdir()
     (voices / 'emma.wav').write_bytes(b'audio')
-    os.utime(voices / 'emma.wav', (time.time() - 100, time.time() - 100))
     (cache / 'emma.english_2026-04.safetensors').write_bytes(b'3.x state')
     (cache / 'orphan.english_2026-04.safetensors').write_bytes(b'3.x state')
     monkeypatch.setattr('app.config.Config.VOICE_CACHE_DIR', str(cache))
@@ -489,11 +486,49 @@ def test_get_voice_state_reencodes_unstamped_cache_with_older_audio(
         assert str(mock_save.call_args.args[1]).endswith('emma.english_2026-04.safetensors')
 
         mock_save.reset_mock()
-        service.get_voice_state('orphan')
+        with caplog.at_level(logging.WARNING, logger='PocketTTS.tts'):
+            service.get_voice_state('orphan')
         assert str(mock_tts_model.get_state_for_audio_prompt.call_args.args[0]).endswith(
             'orphan.english_2026-04.safetensors'
         )
         mock_save.assert_not_called()
+    assert any('no source audio' in r.message for r in caplog.records)
+
+
+@patch('app.services.tts._ensure_pocket_tts')
+def test_get_voice_state_keeps_cache_of_unchanged_audio(
+    _ensure, tmp_path, monkeypatch, mock_tts_model, caplog
+):
+    """Same audio, fresh mtime (an image rebuild): served from the cache, no re-encode."""
+    import logging
+    import os
+    import time
+
+    import torch
+
+    from app.services.voice_cache import save_voice_state
+
+    voices = tmp_path / 'voices'
+    voices.mkdir()
+    cache = tmp_path / 'voice_cache'
+    cache.mkdir()
+    (voices / 'emma.wav').write_bytes(b'audio')
+    cached = cache / 'emma.english_2026-04.safetensors'
+    save_voice_state({'m': {'x': torch.zeros(1)}}, cached, source=voices / 'emma.wav')
+    os.utime(cached, (time.time() - 100, time.time() - 100))
+    monkeypatch.setattr('app.config.Config.VOICE_CACHE_DIR', str(cache))
+
+    service = TTSService()
+    service.set_voices_dir(str(voices))
+    with patch('app.services.tts.TTSModel') as MockModel:
+        MockModel.load_model.return_value = mock_tts_model
+        service.load_model(language='english_2026-04', quantize=False)
+
+    with patch('app.services.tts.save_voice_state') as mock_save, caplog.at_level(logging.WARNING):
+        service.get_voice_state('emma')
+    mock_tts_model.get_state_for_audio_prompt.assert_called_once_with(str(cached))
+    mock_save.assert_not_called()
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
 @patch('app.services.tts._ensure_pocket_tts')

@@ -342,22 +342,34 @@ def apply_atempo_to_pcm_stream(
                 proc.stdin.close()
             except Exception:
                 pass
+            # Stop the source too (the TTS stream: frees its lock) when ffmpeg went away.
+            close = getattr(pcm_chunks, 'close', None)
+            if close is not None:
+                close()
 
     feeder = threading.Thread(target=_feed, name='atempo-feeder', daemon=True)
     feeder.start()
 
     read_size = 4096
+    finished = False
     try:
         while True:
             data = proc.stdout.read1(read_size)  # whatever is ready, up to read_size
             if not data:
                 break
             yield data
+        finished = True
     finally:
-        feeder.join(timeout=5)
-        if proc.poll() is None:
+        if not finished and proc.poll() is None:
+            # The client went away: kill ffmpeg first, so a feeder blocked writing to it
+            # (nobody reads its output any more) gets a broken pipe instead of hanging.
             proc.kill()
+        feeder.join(timeout=5)
+        try:
             proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
 
     if feed_error:
         raise feed_error[0]

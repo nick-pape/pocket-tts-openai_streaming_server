@@ -1,15 +1,17 @@
 # CPU-only PyTorch (smaller, faster install - this project is CPU-only)
 --extra-index-url https://download.pytorch.org/whl/cpu
 
+# Exact versions of what the server imports (and soundfile, torchaudio's audio backend);
+# constraints.txt pins everything these pull in.
+-c constraints.txt
+
 # Core dependencies
-flask>=3.0.0
-waitress>=3.0.0
+flask==3.1.3
+waitress==3.0.2
 pocket-tts==4.0.1
+safetensors==0.8.0
 
 # Audio processing
-torch>=2.0.0,<=2.8.0
-torchaudio>=2.0.0,<=2.8.0
-torchao==0.13.0
-scipy>=1.10.0
-numpy>=1.24.0
-soundfile>=0.12.0
+torch==2.8.0
+torchaudio==2.8.0
+soundfile==0.14.0

@@ -124,17 +124,16 @@ def test_switch_refused_while_switching(device_file):
     assert service.request_device('cuda') == 'busy'
 
 
-def test_quantized_model_switches_by_restart(device_file):
+def test_quantized_model_cannot_move_to_the_gpu(device_file):
     service = TTSService()
     service._device = 'cpu'
     service._active = {'source': 'language', 'value': 'english', 'quantize': True}
-    with patch('torch.cuda.is_available', return_value=True), patch('threading.Timer') as timer:
-        assert service.request_device('cuda') == 'switching'
-    assert service._loading is True
-    restart = timer.call_args[0][1]
-    with patch('os.execv') as execv:
-        restart()
-    execv.assert_called_once()
+    with patch('torch.cuda.is_available', return_value=True):
+        with pytest.raises(RuntimeError, match='int8'):
+            service.request_device('cuda')
+        assert service.request_device('cpu') == 'unchanged'
+    assert service._switching is False
+    assert device_file.read_text() == 'cpu\n'
 
 
 def test_generation_moves_a_stale_voice_state(device_file):
@@ -239,8 +238,15 @@ def test_set_precision_casts_layers_and_keeps_float32_around_them():
     assert len(model[2]._forward_pre_hooks) == 1
 
 
-@pytest.mark.parametrize('value,expected', [('bfloat16', torch.bfloat16), ('fp16', torch.float16),
-                                            ('float32', torch.float32), ('nonsense', torch.float32)])
+@pytest.mark.parametrize(
+    'value,expected',
+    [
+        ('bfloat16', torch.bfloat16),
+        ('fp16', torch.float16),
+        ('float32', torch.float32),
+        ('nonsense', torch.float32),
+    ],
+)
 def test_gpu_dtype(monkeypatch, value, expected):
     from app.services.tts import _gpu_dtype
 
@@ -249,5 +255,7 @@ def test_gpu_dtype(monkeypatch, value, expected):
 
 
 def test_to_device_casts_only_floating_tensors():
-    out = _to_device({'k': torch.zeros(2), 'pos': torch.zeros(2, dtype=torch.long)}, 'cpu', torch.bfloat16)
+    out = _to_device(
+        {'k': torch.zeros(2), 'pos': torch.zeros(2, dtype=torch.long)}, 'cpu', torch.bfloat16
+    )
     assert out['k'].dtype == torch.bfloat16 and out['pos'].dtype == torch.long

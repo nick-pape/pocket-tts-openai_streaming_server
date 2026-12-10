@@ -2,7 +2,7 @@
 Flask routes for the OpenAI-compatible TTS API.
 """
 
-import time
+import threading
 
 from flask import (
     Blueprint,
@@ -256,7 +256,7 @@ def generate_speech():
         return jsonify({'error': "Missing 'input' text"}), 400
 
     voice = data.get('voice', 'alba')
-    stream_request = data.get('stream', False)
+    stream_request = data.get('stream')
 
     response_format = data.get('response_format', 'mp3')
     target_format = validate_format(response_format)
@@ -308,8 +308,11 @@ def generate_speech():
     try:
         voice_state = tts.get_voice_state(voice)
 
-        # Check if streaming should be used
-        use_streaming = stream_request or current_app.config.get('STREAM_DEFAULT', False)
+        # An explicit `stream` wins; STREAM_DEFAULT applies only when it is omitted.
+        if stream_request is None:
+            use_streaming = current_app.config.get('STREAM_DEFAULT', False)
+        else:
+            use_streaming = bool(stream_request)
 
         # Streaming supports only PCM/WAV today; fall back to file for other formats.
         if use_streaming and target_format not in ('pcm', 'wav'):
@@ -330,35 +333,8 @@ def generate_speech():
         return _generate_file(tts, voice_state, text, target_format, speed=speed)
 
     except ValueError as e:
-        msg = str(e)
-        # Detect the legacy-unlabeled-safetensors mismatch pattern. Re-resolving
-        # can itself raise (e.g. SSRF protection on http:// URLs); treat any
-        # failure here as "not a mismatch" and fall through to the generic 400.
-        try:
-            resolved = tts._resolve_voice_path(voice) if not tts._loading else ''
-        except Exception:
-            resolved = ''
-        is_legacy_st = resolved.endswith('.safetensors') and not any(
-            resolved.endswith(f'.{tag}.safetensors') for tag in Config.SUPPORTED_LANGUAGES
-        )
-        mismatch_markers = ('size mismatch', 'Error(s) in loading state_dict', 'shape')
-        if is_legacy_st and any(m in msg for m in mismatch_markers):
-            return jsonify(
-                {
-                    'error': 'voice_model_mismatch',
-                    'message': (
-                        f"Voice '{voice}' appears to have been cloned for a different "
-                        f'model. Upload the original audio (.wav/.mp3/.flac) to '
-                        f're-clone for the active model, or switch to the model it '
-                        f'was generated for.'
-                    ),
-                    'voice': voice,
-                    'active_model': (tts._active or {}).get('value'),
-                }
-            ), 400
-
         logger.warning(f'Voice loading failed: {e}')
-        return jsonify({'error': msg}), 400
+        return jsonify({'error': str(e)}), 400
     except Exception as e:
         logger.exception('Generation failed')
         return jsonify({'error': str(e)}), 500
@@ -366,12 +342,7 @@ def generate_speech():
 
 def _generate_file(tts, voice_state, text: str, fmt: str, speed: float = 1.0):
     """Generate complete audio and return as file."""
-    t0 = time.time()
-    audio_tensor = tts.generate_audio(voice_state, text)
-    generation_time = time.time() - t0
-
-    logger.info(f'Generated {len(text)} chars in {generation_time:.2f}s')
-
+    audio_tensor = tts.generate_audio(voice_state, text)  # logs the generation time
     audio_buffer = convert_audio(audio_tensor, tts.sample_rate, fmt)
     if speed != 1.0:
         audio_buffer = apply_atempo_buffer(audio_buffer, fmt, speed)
@@ -383,33 +354,31 @@ def _generate_file(tts, voice_state, text: str, fmt: str, speed: float = 1.0):
 
 
 def _stream_audio(tts, voice_state, text: str, fmt: str, speed: float = 1.0):
-    """Stream audio chunks."""
-    # Normalize streaming format: we always emit PCM bytes, optionally wrapped
-    # in a WAV container. For non-PCM/WAV formats (e.g. mp3, opus), coerce to
-    # raw PCM to avoid mismatched content-type vs. payload.
-    stream_fmt = fmt
-    if stream_fmt not in ('pcm', 'wav'):
-        logger.warning(
-            "Requested streaming format '%s' is not supported for streaming; "
-            "falling back to 'pcm'.",
-            stream_fmt,
-        )
-        stream_fmt = 'pcm'
+    """Stream PCM chunks, in a WAV container when `fmt` is 'wav' (the caller allows only these)."""
+    # Set when the client goes away, so generation stops even while the atempo feeder
+    # thread is the one waiting on it.
+    stop = threading.Event()
 
     def pcm_chunks():
-        stream = tts.generate_audio_stream(voice_state, text)
-        for chunk_tensor in stream:
-            yield tensor_to_pcm_bytes(chunk_tensor)
+        stream = tts.generate_audio_stream(voice_state, text, stop=stop)
+        try:
+            for chunk_tensor in stream:
+                yield tensor_to_pcm_bytes(chunk_tensor)
+        finally:
+            stream.close()  # releases the TTS lock once generation has wound down
 
     def stream_with_header():
-        # Yield WAV header first if streaming as WAV
-        if stream_fmt == 'wav':
+        if fmt == 'wav':
             yield write_wav_header(tts.sample_rate, num_channels=1, bits_per_sample=16)
-        if speed == 1.0:
-            yield from pcm_chunks()
-        else:
-            yield from apply_atempo_to_pcm_stream(pcm_chunks(), tts.sample_rate, speed)
+        chunks = pcm_chunks()
+        if speed != 1.0:
+            chunks = apply_atempo_to_pcm_stream(chunks, tts.sample_rate, speed)
+        try:
+            # Not `yield from`: stop must be set before `chunks` is closed.
+            for chunk in chunks:  # noqa: UP028
+                yield chunk
+        finally:
+            stop.set()
+            chunks.close()
 
-    mimetype = get_mime_type(stream_fmt)
-
-    return Response(stream_with_context(stream_with_header()), mimetype=mimetype)
+    return Response(stream_with_context(stream_with_header()), mimetype=get_mime_type(fmt))

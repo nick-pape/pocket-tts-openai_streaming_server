@@ -145,39 +145,35 @@ def test_speech_returns_503_when_loading(client, mock_tts_service):
     assert 'reloading' in resp.get_json()['error'].lower()
 
 
-def test_speech_does_not_500_when_resolve_raises_in_mismatch_path(client, mock_tts_service):
-    """If get_voice_state raises ValueError AND _resolve_voice_path itself
-    raises (e.g. SSRF protection on http://), the mismatch detection must
-    not propagate the second exception — it should fall through to a clean
-    400 with the original error message."""
-    mock_tts_service.validate_voice.return_value = (True, 'ok')
+def test_speech_voice_load_error_is_400(client, mock_tts_service):
     mock_tts_service.get_voice_state.side_effect = ValueError('Voice could not be loaded: nope')
-    mock_tts_service._resolve_voice_path.side_effect = ValueError('URL scheme not allowed')
-
-    resp = client.post(
-        '/v1/audio/speech', json={'input': 'hi', 'voice': 'http://evil.example/voice.wav'}
-    )
-    assert resp.status_code == 400
-    assert resp.get_json()['error'].startswith('Voice could not be loaded')
-
-
-def test_speech_voice_model_mismatch_returns_400_with_code(client, mock_tts_service, tmp_path):
-    """When the resolved voice is a legacy unlabeled .safetensors and pocket-tts
-    raises a shape-mismatch during load, the route surfaces a helpful error."""
-    # Simulate: validate_voice succeeds, get_voice_state raises.
-    legacy = tmp_path / 'emma.safetensors'
-    legacy.write_bytes(b'x')
-    mock_tts_service.validate_voice.return_value = (True, 'ok')
-    mock_tts_service._resolve_voice_path.return_value = str(legacy)
-    mock_tts_service.get_voice_state.side_effect = ValueError(
-        "Voice 'emma' could not be loaded: RuntimeError: size mismatch for layer.0.weight"
-    )
     resp = client.post('/v1/audio/speech', json={'input': 'hi', 'voice': 'emma'})
     assert resp.status_code == 400
-    body = resp.get_json()
-    assert body['error'] == 'voice_model_mismatch'
-    assert body['voice'] == 'emma'
-    assert body['active_model'] == 'english'
+    assert resp.get_json()['error'] == 'Voice could not be loaded: nope'
+
+
+@pytest.mark.parametrize(
+    ('stream', 'default', 'streams'),
+    [(None, True, True), (None, False, False), (False, True, False), (True, False, True)],
+)
+def test_explicit_stream_overrides_stream_default(
+    client, mock_tts_service, monkeypatch, stream, default, streams
+):
+    import app.routes as routes_module
+
+    client.application.config['STREAM_DEFAULT'] = default
+    calls = []
+    monkeypatch.setattr(
+        routes_module, '_stream_audio', lambda *a, **k: calls.append('stream') or 'x'
+    )
+    monkeypatch.setattr(
+        routes_module, '_generate_file', lambda *a, **k: calls.append('file') or 'x'
+    )
+    body = {'input': 'hi', 'voice': 'alba', 'response_format': 'pcm'}
+    if stream is not None:
+        body['stream'] = stream
+    client.post('/v1/audio/speech', json=body)
+    assert calls == ['stream' if streams else 'file']
 
 
 def test_health_includes_active_model(client, mock_tts_service):

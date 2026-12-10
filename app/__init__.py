@@ -81,10 +81,7 @@ def init_tts_service(
     # Set voices directory
     if voices_dir:
         tts.set_voices_dir(voices_dir)
-    else:
-        # Check for bundled voices
-        bundle_voices, _ = Config.get_bundle_paths()
-        if bundle_voices:
-            tts.set_voices_dir(bundle_voices)
+    elif Config.IS_FROZEN and (Config.BASE_PATH / 'voices').is_dir():
+        tts.set_voices_dir(str(Config.BASE_PATH / 'voices'))  # bundled in the executable
 
     logger.info('TTS service initialized')
