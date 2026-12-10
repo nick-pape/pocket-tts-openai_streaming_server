@@ -286,6 +286,9 @@ def apply_atempo_to_pcm_stream(
     # Raw PCM needs no probing, so skip ffmpeg's input analysis (by default it
     # reads up to ~5 s of audio before emitting anything) and flush every
     # output packet: the first audio should leave as soon as it is generated.
+    # Not `-fflags nobuffer`: with it ffmpeg dropped the first ~100 ms of every
+    # clip, so each sentence started abruptly (a click at every pause), and it
+    # bought no latency (first audio out ~57 ms either way).
     try:
         proc = subprocess.Popen(
             [
@@ -297,8 +300,6 @@ def apply_atempo_to_pcm_stream(
                 '32',
                 '-analyzeduration',
                 '0',
-                '-fflags',
-                'nobuffer',
                 '-f',
                 's16le',
                 '-ar',
