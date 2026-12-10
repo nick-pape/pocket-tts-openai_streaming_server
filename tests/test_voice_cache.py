@@ -4,6 +4,7 @@ from app.services.voice_cache import (
     active_model_tag,
     cache_encoder,
     cache_is_stale,
+    file_sha256,
     known_model_tags,
     list_voice_stems,
     parse_safetensors_name,
@@ -58,13 +59,6 @@ def test_active_model_tag_strips_dots_from_derived_tag():
     so a dotted tag would be mis-parsed and break voice listing."""
     tag = active_model_tag('/opt/models/english.v2.yaml')
     assert '.' not in tag
-
-
-def test_active_model_tag_handles_bundled_hash_filename():
-    """The bundled model is named like 'b6369a24.yaml' — the derived tag
-    should be the hex stem, no dots."""
-    tag = active_model_tag('/app/model/b6369a24.yaml')
-    assert tag == 'b6369a24'
 
 
 def test_known_model_tags_includes_all_supported_plus_alias_targets():
@@ -159,33 +153,6 @@ def test_resolve_voice_path_respects_alias(tmp_voices, tmp_cache):
     assert result == tmp_cache / 'emma.english_2026-10.safetensors'
 
 
-def test_resolve_voice_path_finds_alias_tagged_file(tmp_voices, tmp_cache):
-    """Files tagged with the alias itself (e.g. emma.english.safetensors) should
-    resolve when canonical-tagged file is absent — supports caches written by
-    older versions or by external tools using the alias."""
-    (tmp_cache / 'emma.english.safetensors').write_bytes(b'fake-st')
-    result = resolve_voice_path(
-        'emma',
-        active_model='english',
-        voices_dir=tmp_voices,
-        cache_dir=tmp_cache,
-    )
-    assert result == tmp_cache / 'emma.english.safetensors'
-
-
-def test_resolve_voice_path_canonical_preferred_over_alias(tmp_voices, tmp_cache):
-    """When both canonical and alias-tagged files exist, prefer canonical."""
-    (tmp_cache / 'emma.english.safetensors').write_bytes(b'fake-st')
-    (tmp_cache / 'emma.english_2026-10.safetensors').write_bytes(b'fake-st')
-    result = resolve_voice_path(
-        'emma',
-        active_model='english',
-        voices_dir=tmp_voices,
-        cache_dir=tmp_cache,
-    )
-    assert result == tmp_cache / 'emma.english_2026-10.safetensors'
-
-
 def test_resolve_voice_path_voices_dir_tagged_cache(tmp_voices, tmp_cache):
     """A tagged cache dropped directly into voices_dir (e.g. by WingmanAI) is honored."""
     (tmp_voices / 'emma.german_24l.safetensors').write_bytes(b'fake-st')
@@ -220,34 +187,46 @@ def test_list_voice_stems_ignores_unknown_extensions(tmp_voices, tmp_cache):
     assert stems == ['emma']
 
 
-def test_cache_is_stale_true_when_source_newer(tmp_voices, tmp_cache):
-    import os
-    import time
+def test_resolve_voice_path_ignores_alias_tagged_file(tmp_voices, tmp_cache):
+    """`emma.english.safetensors` may be a state for another model (`english` meant
+    english_2026-04 in pocket-tts 3.x): only the canonical tag resolves."""
+    (tmp_cache / 'emma.english.safetensors').write_bytes(b'fake-st')
+    (tmp_voices / 'emma.wav').write_bytes(b'audio')
+    result = resolve_voice_path(
+        'emma', active_model='english', voices_dir=tmp_voices, cache_dir=tmp_cache
+    )
+    assert result == tmp_voices / 'emma.wav'
 
-    cache = tmp_cache / 'emma.english_2026-04.safetensors'
-    cache.write_bytes(b'old')
-    old_time = time.time() - 100
-    os.utime(cache, (old_time, old_time))
 
+def test_cache_is_stale_true_when_source_audio_changed(tmp_voices, tmp_cache):
     source = tmp_voices / 'emma.wav'
-    source.write_bytes(b'new')  # mtime = now
-
+    source.write_bytes(b'old')
+    cache = tmp_cache / 'emma.english_2026-04.safetensors'
+    save_voice_state(_state(), cache, source=source)
+    source.write_bytes(b'new')
     assert cache_is_stale(cache_path=cache, source_path=source) is True
 
 
-def test_cache_is_stale_false_when_cache_newer(tmp_voices, tmp_cache):
-    source = tmp_voices / 'emma.wav'
-    source.write_bytes(b'old')
+def test_cache_is_stale_false_for_same_audio_with_a_fresh_mtime(tmp_voices, tmp_cache):
+    """An image rebuild touches every bundled voice; that alone must not re-encode."""
     import os
     import time
 
-    old_time = time.time() - 100
-    os.utime(source, (old_time, old_time))
+    source = tmp_voices / 'emma.wav'
+    source.write_bytes(b'audio')
+    cache = tmp_cache / 'emma.english_2026-04.safetensors'
+    save_voice_state(_state(), cache, source=source)
+    os.utime(cache, (time.time() - 100, time.time() - 100))  # source now newer than cache
+    assert cache_is_stale(cache_path=cache, source_path=source) is False
 
+
+def test_cache_is_stale_true_without_source_hash(tmp_voices, tmp_cache):
+    """Caches from before the hash was stamped re-encode once."""
+    source = tmp_voices / 'emma.wav'
+    source.write_bytes(b'audio')
     cache = tmp_cache / 'emma.english_2026-04.safetensors'
     save_voice_state(_state(), cache)
-
-    assert cache_is_stale(cache_path=cache, source_path=source) is False
+    assert cache_is_stale(cache_path=cache, source_path=source) is True
 
 
 def test_cache_is_stale_false_when_source_missing(tmp_voices, tmp_cache):
@@ -269,22 +248,18 @@ def _state():
     }
 
 
-def _older_source(tmp_voices):
-    import os
-    import time
-
+def _source(tmp_voices):
     source = tmp_voices / 'emma.wav'
     source.write_bytes(b'audio')
-    os.utime(source, (time.time() - 100, time.time() - 100))
     return source
 
 
 def test_cache_is_stale_true_when_unstamped(tmp_voices, tmp_cache):
-    """Caches written before the version stamp (pocket-tts 3.x) are re-encoded even
-    though they are newer than their audio: 4.0's end_on_pause never ran on them."""
+    """Caches written before the version stamp (pocket-tts 3.x) are re-encoded: 4.0's
+    end_on_pause never ran on them."""
     from safetensors.torch import save_file
 
-    source = _older_source(tmp_voices)
+    source = _source(tmp_voices)
     cache = tmp_cache / 'emma.english_2026-04.safetensors'
     save_file({'m/cache': _state()['transformer.layers.0.self_attn']['cache']}, str(cache))
 
@@ -295,23 +270,27 @@ def test_cache_is_stale_true_when_unstamped(tmp_voices, tmp_cache):
 def test_cache_is_stale_true_when_other_pocket_tts_version(tmp_voices, tmp_cache):
     from safetensors.torch import save_file
 
-    source = _older_source(tmp_voices)
+    source = _source(tmp_voices)
     cache = tmp_cache / 'emma.english_2026-04.safetensors'
     save_file(
         {'m/x': _state()['transformer.layers.0.self_attn']['offset']},
         str(cache),
-        metadata={'pocket_tts': '3.0.2'},
+        metadata={'pocket_tts': '3.0.2', 'source_sha256': file_sha256(source)},
     )
 
     assert cache_is_stale(cache_path=cache, source_path=source) is True
 
 
-def test_save_voice_state_stamps_running_pocket_tts_version(tmp_cache):
+def test_save_voice_state_stamps_version_and_source_hash(tmp_voices, tmp_cache):
+    import hashlib
+
     from app.services.versions import get_versions
+    from app.services.voice_cache import cache_metadata
 
     cache = tmp_cache / 'emma.english_2026-04.safetensors'
-    save_voice_state(_state(), cache)
+    save_voice_state(_state(), cache, source=_source(tmp_voices))
     assert cache_encoder(cache) == get_versions()['pocket_tts']
+    assert cache_metadata(cache)['source_sha256'] == hashlib.sha256(b'audio').hexdigest()
 
 
 def test_save_voice_state_round_trips_through_pocket_tts(tmp_cache):

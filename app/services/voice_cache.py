@@ -3,6 +3,7 @@
 Kept separate from tts.py so it can be exercised without loading pocket-tts.
 """
 
+import hashlib
 import re
 from pathlib import Path
 
@@ -69,36 +70,21 @@ def resolve_voice_path(
     voices_dir: Path | None,
     cache_dir: Path | None,
 ) -> Path | str:
-    """Resolve a voice identifier to its on-disk source.
-
-    Preference order (within each directory, the canonical-tagged filename
-    is checked first; if `active_model` is an alias, the alias-tagged
-    filename is checked as a fallback so files written under either name
-    resolve correctly):
+    """Resolve a voice identifier to its on-disk source, in this order:
       1. cache_dir/<voice_id>.<canonical_tag>.safetensors
-      2. cache_dir/<voice_id>.<active_model>.safetensors  (alias fallback)
-      3. voices_dir/<voice_id>.<canonical_tag>.safetensors
-      4. voices_dir/<voice_id>.<active_model>.safetensors  (alias fallback)
-      5. voices_dir/<voice_id>.{wav,mp3,flac}
-      6. voices_dir/<voice_id>.safetensors  (legacy unlabeled)
-      7. The bare voice_id string — pocket-tts will resolve (e.g. built-ins).
+      2. voices_dir/<voice_id>.<canonical_tag>.safetensors
+      3. voices_dir/<voice_id>.{wav,mp3,flac}
+      4. voices_dir/<voice_id>.safetensors  (legacy unlabeled)
+      5. The bare voice_id string — pocket-tts will resolve (e.g. built-ins).
 
-    New caches are always written using the canonical tag (see
-    `_save_cloned_state` in tts.py), so the alias-tagged paths exist only
-    for files placed by external tools or by users running an older version.
+    Only the canonical tag counts: an alias's meaning changes between pocket-tts
+    versions (`english` was english_2026-04 in 3.x), so `<voice>.english.safetensors`
+    may hold a state for another model.
     """
-    canonical_tag = active_model_tag(active_model)
-    candidates = [f'{voice_id}.{canonical_tag}.safetensors']
-    if active_model != canonical_tag:
-        candidates.append(f'{voice_id}.{active_model}.safetensors')
-
+    name = f'{voice_id}.{active_model_tag(active_model)}.safetensors'
     for directory in (cache_dir, voices_dir):
-        if not directory:
-            continue
-        for name in candidates:
-            p = directory / name
-            if p.exists():
-                return p
+        if directory and (directory / name).exists():
+            return directory / name
 
     if voices_dir:
         for ext in ('.wav', '.mp3', '.flac'):
@@ -137,42 +123,61 @@ def list_voice_stems(
     return sorted(stems)
 
 
-# Header key naming the pocket-tts version that encoded a cached state. pocket-tts
-# loads a cached state verbatim, so a state encoded by another version misses that
-# version's prompt handling (4.0 makes every prompt end on a pause).
+# Header keys of a cached state: the pocket-tts version that encoded it, and the SHA-256
+# of the audio it was encoded from. pocket-tts loads a cached state verbatim, so a state
+# encoded by another version misses that version's prompt handling (4.0 makes every
+# prompt end on a pause). A hash, not mtimes: an image rebuild gives every bundled voice
+# a fresh mtime without changing it.
 ENCODER_KEY = 'pocket_tts'
+SOURCE_KEY = 'source_sha256'
 
 
-def save_voice_state(state: dict, target: Path) -> None:
-    """Write a voice state like pocket-tts's export_model_state, stamped with ENCODER_KEY."""
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for block in iter(lambda: f.read(1 << 20), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def save_voice_state(state: dict, target: Path, source: Path | None = None) -> None:
+    """Write a voice state like pocket-tts's export_model_state, stamped with ENCODER_KEY
+    and, when it was encoded from `source` audio, that file's SOURCE_KEY hash."""
     from safetensors.torch import save_file
 
     from app.services.versions import get_versions
 
+    metadata = {ENCODER_KEY: get_versions()['pocket_tts']}
+    if source is not None:
+        metadata[SOURCE_KEY] = file_sha256(source)
     flat = {f'{module}/{key}': t for module, ts in state.items() for key, t in ts.items()}
-    save_file(flat, str(target), metadata={ENCODER_KEY: get_versions()['pocket_tts']})
+    save_file(flat, str(target), metadata=metadata)
 
 
-def cache_encoder(cache_path: Path) -> str | None:
-    """The pocket-tts version stamped in a cached state; None if unstamped or unreadable."""
+def cache_metadata(cache_path: Path) -> dict:
+    """A cached state's header metadata; empty if it has none or is unreadable."""
     from safetensors import safe_open
 
     try:
         with safe_open(str(cache_path), framework='numpy') as f:
-            return (f.metadata() or {}).get(ENCODER_KEY)
+            return f.metadata() or {}
     except Exception:
-        return None
+        return {}
+
+
+def cache_encoder(cache_path: Path) -> str | None:
+    """The pocket-tts version stamped in a cached state; None if unstamped or unreadable."""
+    return cache_metadata(cache_path).get(ENCODER_KEY)
 
 
 def cache_is_stale(cache_path: Path, source_path: Path) -> bool:
-    """True when `source_path` exists and the cache is older than it or was encoded by
-    another pocket-tts version (or is unstamped). Without source audio it never is."""
-    if not source_path.exists():
+    """True when `source_path` exists and the cache was not encoded from exactly that
+    audio by the running pocket-tts version. Without source audio it never is."""
+    if not source_path.exists() or not cache_path.exists():
         return False
-    if not cache_path.exists():
-        return False
-    if source_path.stat().st_mtime > cache_path.stat().st_mtime:
-        return True
     from app.services.versions import get_versions
 
-    return cache_encoder(cache_path) != get_versions()['pocket_tts']
+    metadata = cache_metadata(cache_path)
+    if metadata.get(ENCODER_KEY) != get_versions()['pocket_tts']:
+        return True
+    return metadata.get(SOURCE_KEY) != file_sha256(source_path)

@@ -94,10 +94,6 @@ class Config:
         str(BASE_PATH / 'voice_cache'),
     )
 
-    DEFAULT_VOICE = os.environ.get(
-        'POCKET_TTS_DEFAULT_VOICE', 'hf://kyutai/tts-voices/alba-mackenna/casual.wav'
-    )
-
     # Voice directory
     VOICES_DIR = os.environ.get('POCKET_TTS_VOICES_DIR', None)
 
@@ -134,21 +130,6 @@ class Config:
 
     # Built-in voice mappings (these are resolved by pocket-tts internally)
     BUILTIN_VOICES = ['alba', 'marius', 'javert', 'jean', 'fantine', 'cosette', 'eponine', 'azelma']
-
-    # Supported audio extensions for custom voices
-    VOICE_EXTENSIONS = ('.wav', '.mp3', '.flac', '.safetensors')
-
-    @classmethod
-    def get_bundle_paths(cls) -> tuple:
-        """Get bundled paths for frozen executables."""
-        if cls.IS_FROZEN:
-            voices_dir = cls.BASE_PATH / 'voices'
-            model_path = cls.BASE_PATH / 'model' / 'b6369a24.yaml'
-            return (
-                str(voices_dir) if voices_dir.is_dir() else None,
-                str(model_path) if model_path.is_file() else None,
-            )
-        return None, None
 
     @classmethod
     def get_template_folder(cls) -> str:

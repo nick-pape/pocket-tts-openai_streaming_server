@@ -3,6 +3,7 @@ TTS Service - handles model loading, voice management, and audio generation.
 """
 
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -47,8 +48,12 @@ def _gpu_dtype():
     """The torch dtype for CUDA weights (Config.GPU_DTYPE); float32 for anything unknown."""
     import torch
 
-    dtype = {'bfloat16': torch.bfloat16, 'bf16': torch.bfloat16,
-             'float16': torch.float16, 'fp16': torch.float16}.get(Config.GPU_DTYPE)
+    dtype = {
+        'bfloat16': torch.bfloat16,
+        'bf16': torch.bfloat16,
+        'float16': torch.float16,
+        'fp16': torch.float16,
+    }.get(Config.GPU_DTYPE)
     if dtype is None and Config.GPU_DTYPE not in ('float32', 'fp32', ''):
         logger.warning('Unknown POCKET_TTS_GPU_DTYPE %r; using float32', Config.GPU_DTYPE)
     return dtype or torch.float32
@@ -56,7 +61,9 @@ def _gpu_dtype():
 
 def _cast_in(module, args):
     return tuple(
-        a.to(module.weight.dtype) if hasattr(a, 'is_floating_point') and a.is_floating_point() else a
+        a.to(module.weight.dtype)
+        if hasattr(a, 'is_floating_point') and a.is_floating_point()
+        else a
         for a in args
     )
 
@@ -76,7 +83,11 @@ def _set_precision(model, dtype) -> None:
     import torch
 
     if not getattr(model, '_precision_hooks', False):
-        keep = {id(m.in_proj) for m in model.modules() if hasattr(m, 'in_proj') and hasattr(m, 'out_proj')}
+        keep = {
+            id(m.in_proj)
+            for m in model.modules()
+            if hasattr(m, 'in_proj') and hasattr(m, 'out_proj')
+        }
         for m in model.modules():
             if isinstance(m, (torch.nn.Linear, torch.nn.Conv1d, torch.nn.ConvTranspose1d)):
                 m.register_forward_pre_hook(_cast_in)
@@ -111,7 +122,6 @@ class TTSService:
     """
 
     def __init__(self):
-        import threading
         from collections import OrderedDict
 
         self.model = None
@@ -160,8 +170,10 @@ class TTSService:
             return
 
         audio_path = Path(audio_path)
-        tag = active_model_tag((self._active or {}).get('value') or 'english')
-        target = self.cache_dir / f'{audio_path.stem}.{tag}.safetensors'
+        target = (
+            self.cache_dir
+            / f'{audio_path.stem}.{active_model_tag(self._active_model())}.safetensors'
+        )
         # Caching is best-effort: swallow any failure so a broken cache write
         # never blocks voice loading. safetensors raises SafetensorError (not
         # OSError) on serialization I/O failures, so we catch broadly. Keep
@@ -169,10 +181,19 @@ class TTSService:
         try:
             import torch
 
-            save_voice_state(_to_device(state, 'cpu', torch.float32), target)
+            save_voice_state(_to_device(state, 'cpu', torch.float32), target, source=audio_path)
             logger.info(f'Saved cloned voice state to {target}')
         except Exception:
             logger.warning(f'Could not save voice cache to {target}', exc_info=True)
+
+    def _active_model(self) -> str:
+        """The language or config path the model was loaded from (pocket-tts's default if none)."""
+        value = (self._active or {}).get('value')
+        if value:
+            return value
+        from pocket_tts.default_parameters import DEFAULT_LANGUAGE
+
+        return DEFAULT_LANGUAGE
 
     @property
     def is_loaded(self) -> bool:
@@ -217,12 +238,6 @@ class TTSService:
         t0 = time.time()
 
         effective_path = model_path
-
-        if not effective_path:
-            _, bundle_model = Config.get_bundle_paths()
-            if bundle_model and os.path.isfile(bundle_model):
-                effective_path = bundle_model
-                logger.info(f'Using bundled model: {effective_path}')
 
         device = _usable_device(Config.requested_device())
         if device == 'cuda' and quantize:
@@ -318,7 +333,7 @@ class TTSService:
         """Reload the model synchronously.
 
         Validates, atomically claims the reload slot, then performs the swap
-        while holding the model lock. Pocket-tts v2 `TTSModel` is not
+        while holding the model lock. pocket-tts's `TTSModel` is not
         thread-safe so generation is serialized via the same lock.
 
         Raises:
@@ -340,8 +355,6 @@ class TTSService:
         reload was already in progress. Validation errors are still raised
         synchronously so the caller can surface them as 400/403.
         """
-        import threading
-
         self._validate_reload(language)
         if not self._claim_loading(language, quantize):
             return False
@@ -380,16 +393,18 @@ class TTSService:
 
         When the resolved path is raw audio, encode it against the active model
         and persist the result as <stem>.<active_tag>.safetensors in cache_dir.
-        If a tagged cache exists but its source audio is newer, or another pocket-tts
-        version encoded it, regenerate (see voice_cache.cache_is_stale).
+        If a cache exists but was encoded from other audio than its source file now
+        holds, or by another pocket-tts version, regenerate (see voice_cache.cache_is_stale).
 
-        Pocket-tts v2 `TTSModel` is not thread-safe, so model invocations are
+        pocket-tts's `TTSModel` is not thread-safe, so model invocations are
         serialized under `self._lock` (the same lock that protects generation
         and reload).
         """
 
+        from app.services.versions import get_versions
         from app.services.voice_cache import (
             AUDIO_EXTENSIONS,
+            cache_encoder,
             cache_is_stale,
             known_model_tags,
             parse_safetensors_name,
@@ -423,16 +438,26 @@ class TTSService:
         )
         regenerate_from_source: Path | None = None
 
-        if resolved_path and resolved_path.suffix == '.safetensors' and self.voices_dir:
+        if resolved_path and resolved_path.suffix == '.safetensors':
             # Use the same parser the cache module uses so stems containing
             # dots (e.g. "John.Doe.english_2026-04.safetensors" → "John.Doe")
             # are extracted correctly.
             stem, _tag = parse_safetensors_name(resolved_path.name, known_model_tags())
-            for ext in AUDIO_EXTENSIONS:
-                source = Path(self.voices_dir) / f'{stem}{ext}'
+            sources = (
+                [Path(self.voices_dir) / f'{stem}{ext}' for ext in AUDIO_EXTENSIONS]
+                if self.voices_dir
+                else []
+            )
+            source = next((p for p in sources if p.exists()), None)
+            if source is not None:
                 if cache_is_stale(cache_path=resolved_path, source_path=source):
                     regenerate_from_source = source
-                    break
+            elif (encoder := cache_encoder(resolved_path)) != get_versions()['pocket_tts']:
+                logger.warning(
+                    f'{resolved_path.name} was encoded by pocket-tts {encoder or "(unknown)"}, '
+                    f'not {get_versions()["pocket_tts"]}, and has no source audio to re-encode '
+                    f'from: it may sound off'
+                )
 
         logger.info(f'Loading voice: {resolved_key}')
         t0 = time.time()
@@ -452,7 +477,8 @@ class TTSService:
                     # Pre-made .safetensors OR built-in OR hf:// — let pocket-tts handle it.
                     state = self.model.get_state_for_audio_prompt(resolved_key)
 
-                # Cached states load on the CPU; keep each one where the model is.
+                # States come back in float32; the attention (KV cache included) runs in
+                # _state_dtype, bf16 with POCKET_TTS_GPU_DTYPE=bfloat16.
                 state = _to_device(state, self._device, self._state_dtype())
                 if self._device == 'cuda':
                     import torch
@@ -514,11 +540,9 @@ class TTSService:
                 if exact.exists():
                     return str(exact)
 
-        active_model = (self._active or {}).get('value') or 'english'
-
         resolved = resolve_voice_path(
             voice_id=voice_id_or_path,
-            active_model=active_model,
+            active_model=self._active_model(),
             voices_dir=voices_path,
             cache_dir=self.cache_dir,
         )
@@ -579,17 +603,40 @@ class TTSService:
         logger.info(f'Generated {len(text)} chars in {gen_time:.2f}s')
         return audio
 
-    def generate_audio_stream(self, voice_state: dict, text: str):
-        """Generate audio in streaming chunks. Holds the lock for the entire stream."""
+    def generate_audio_stream(
+        self, voice_state: dict, text: str, stop: threading.Event | None = None
+    ):
+        """Generate audio in streaming chunks. Holds the lock for the entire stream.
+
+        Closing the generator (the client went away) or setting `stop` ends the stream:
+        pocket-tts then generates no further frames, and its generation and decoder threads
+        wind down before the lock is released, so the next request starts on an idle model.
+        """
         if self._loading:
             raise RuntimeError('model reloading')
         if not self.is_loaded:
             raise RuntimeError('Model not loaded')
 
+        stop = stop or threading.Event()
         logger.info(f'Starting streaming generation for {len(text)} chars')
         with self._lock:
-            voice_state = _to_device(voice_state, self._device, self._state_dtype())  # see generate_audio
-            yield from self.model.generate_audio_stream(voice_state, text)
+            # See generate_audio.
+            voice_state = _to_device(voice_state, self._device, self._state_dtype())
+            chunks = self.model.generate_audio_stream(voice_state, text, stop=stop)
+            try:
+                # Not `yield from`: on close it would close `chunks` mid-sentence, undrained.
+                for chunk in chunks:  # noqa: UP028
+                    yield chunk
+            except GeneratorExit:
+                stop.set()
+                # Drain what is already queued; pocket-tts then joins its decoder thread.
+                try:
+                    for _ in chunks:
+                        pass
+                except Exception:
+                    logger.debug('Error while stopping a stream', exc_info=True)
+                logger.info('Streaming generation stopped: the client went away')
+                raise
 
     def request_device(self, device: str) -> str:
         """Move the model and its cached voice states to `device` ('cpu' or 'cuda'), in this process.
@@ -599,13 +646,9 @@ class TTSService:
         On the CPU only the CUDA context (~300 MiB) stays on the GPU. The CPU path makes no CUDA
         calls, so a GPU arbiter can free that as well by suspending this process with NVIDIA's
         cuda-checkpoint (and must resume it before asking for 'cuda' again).
-        An int8-quantized model can't move to the GPU, so it still switches by restarting.
+        An int8-quantized model can't move to the GPU: switching it raises RuntimeError.
         Returns 'unchanged', 'switching', or 'busy' (a reload or switch is already running).
         """
-        import os
-        import sys
-        import threading
-
         if device not in ('cpu', 'cuda'):
             raise ValueError(f"device must be 'cpu' or 'cuda', not {device!r}")
         if not Config.DEVICE_FILE:
@@ -613,26 +656,16 @@ class TTSService:
         with self._state_lock:
             if self._loading or self._switching:
                 return 'busy'
-            # Persist the choice so a restart (process or container) comes back on it.
-            Path(Config.DEVICE_FILE).write_text(device + '\n')
             # 'cuda' without a usable GPU would stay on CPU anyway.
             target = _usable_device(device)
+            if target != self._device and (self._active or {}).get('quantize'):
+                raise RuntimeError('An int8-quantized model cannot move to the GPU')
+            # Persist the choice so a restart (process or container) comes back on it.
+            Path(Config.DEVICE_FILE).write_text(device + '\n')
             if target == self._device:
                 return 'unchanged'
-            if not (self._active or {}).get('quantize'):
-                self._switching = True
-                threading.Thread(target=self._move_to, args=(target,), daemon=True).start()
-                return 'switching'
-            self._loading = True
-
-        def _restart():
-            with self._lock:  # wait for the stream in flight, then replace the process
-                logger.info(f'Restarting on {device} (was {self._device}): int8 model')
-                for handler in logger.handlers:
-                    handler.flush()
-                os.execv(sys.executable, [sys.executable, *sys.argv])
-
-        threading.Timer(0.2, _restart).start()  # let the 202 go out first
+            self._switching = True
+        threading.Thread(target=self._move_to, args=(target,), daemon=True).start()
         return 'switching'
 
     def _move_to(self, device: str) -> None:

@@ -67,7 +67,7 @@ server.py                    # Entry point, CLI, starts Waitress
 | `--text-preprocess`    | `POCKET_TTS_TEXT_PREPROCESS_DEFAULT` | `false` | Enable text preprocessing by default |
 | `--log-level`          | `POCKET_TTS_LOG_LEVEL`     | `INFO`  | Log verbosity                                    |
 
-**Note**: `--language` and `--model-path` are mutually exclusive. Use `--language` to select a built-in language model (requires pocket-tts>=2.0.0).
+**Note**: `--language` and `--model-path` are mutually exclusive. Use `--language` to select one of the models in `Config.SUPPORTED_LANGUAGES` (the predefined configs of the pinned pocket-tts).
 
 ## Voice Resolution Order
 

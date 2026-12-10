@@ -4,7 +4,7 @@
 -r requirements.txt
 
 # Linting and formatting
-ruff
+ruff==0.17.6
 
 # Testing
-pytest
+pytest==9.2.0
