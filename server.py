@@ -13,6 +13,7 @@ Usage:
 """
 
 import argparse
+import multiprocessing
 import os
 import sys
 
@@ -43,7 +44,11 @@ Environment Variables:
     POCKET_TTS_MODEL_PATH   Path to model config file
     POCKET_TTS_LANGUAGE     Model language (e.g., english, french_24l)
     POCKET_TTS_QUANTIZE     Enable int8 quantization (default: false; CPU only)
-    POCKET_TTS_DEVICE       cpu (default) or cuda; cuda falls back to CPU without a GPU
+    POCKET_TTS_DEVICE       cpu (default), cuda or a POCKET_TTS_GPUS name; a GPU falls
+                            back to the CPU at boot when it is not usable
+    POCKET_TTS_GPUS         Named GPUs for POST /v1/device: pro2000=GPU-<uuid>,...
+                            (cuda = the first); the model runs in a worker process
+                            with CUDA_VISIBLE_DEVICES set to that UUID
     POCKET_TTS_CPU_THREADS  Torch threads on CPU (default: pocket-tts's 1)
     POCKET_TTS_GPU_DTYPE    Weights on CUDA: float32 (default), bfloat16 or float16
     POCKET_TTS_DEVICE_FILE  Enables POST /v1/device; holds the device chosen there
@@ -139,6 +144,13 @@ def main():
         )
         sys.exit(1)
 
+    # Validate POCKET_TTS_GPUS (device names for POST /v1/device)
+    try:
+        Config.gpus()
+    except ValueError as e:
+        logger.error(f'POCKET_TTS_GPUS: {e}')
+        sys.exit(1)
+
     # Initialize TTS service
     try:
         init_tts_service(
@@ -167,4 +179,5 @@ def main():
 
 
 if __name__ == '__main__':
+    multiprocessing.freeze_support()  # the TTS worker is a spawned process (Windows exe)
     main()

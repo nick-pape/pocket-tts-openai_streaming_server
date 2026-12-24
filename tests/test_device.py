@@ -1,4 +1,4 @@
-"""Tests for running on CUDA and switching device at runtime."""
+"""Tests for device names, running on CUDA, and the /v1/device routes."""
 
 from unittest.mock import MagicMock, patch
 
@@ -6,8 +6,11 @@ import pytest
 import torch
 
 from app import create_app
-from app.config import Config
-from app.services.tts import TTSService, _to_device
+from app.config import Config, parse_gpus
+from app.services.engine import TTSEngine, _to_device
+
+UUID_2000 = 'GPU-042734d0-f43c-04fc-33c3-01f12bbfdc7a'
+UUID_4500 = 'GPU-cf52f0f6-9d48-3947-90af-8790c6b0c1bd'
 
 
 @pytest.fixture
@@ -15,7 +18,51 @@ def device_file(tmp_path, monkeypatch):
     f = tmp_path / 'device'
     monkeypatch.setattr(Config, 'DEVICE_FILE', str(f))
     monkeypatch.setattr(Config, 'DEVICE', 'cpu')
+    monkeypatch.setattr(Config, 'GPUS', '')
     return f
+
+
+@pytest.fixture
+def gpus(monkeypatch):
+    monkeypatch.setattr(Config, 'GPUS', f'Pro2000={UUID_2000}, pro4500={UUID_4500}')
+
+
+# ── device names ───────────────────────────────────────────────────────────────
+
+
+def test_parse_gpus_keeps_order_and_lowercases_names():
+    assert parse_gpus(f'Pro2000={UUID_2000}, pro4500={UUID_4500},') == {
+        'pro2000': UUID_2000,
+        'pro4500': UUID_4500,
+    }
+    assert parse_gpus('') == {}
+
+
+@pytest.mark.parametrize(
+    'spec', ['pro2000', 'pro2000=', '=GPU-x', 'cpu=GPU-x', 'cuda=GPU-x', 'a=GPU-x,A=GPU-y']
+)
+def test_parse_gpus_rejects_malformed_entries(spec):
+    with pytest.raises(ValueError):
+        parse_gpus(spec)
+
+
+def test_device_names_with_gpus(gpus):
+    assert Config.device_names() == ['cpu', 'cuda', 'pro2000', 'pro4500']
+    assert Config.canonical_device('cuda') == 'pro2000'  # the first listed
+    assert Config.canonical_device(' PRO4500\n') == 'pro4500'
+    assert Config.canonical_device('cpu') == 'cpu'
+    assert Config.canonical_device('pro6000') is None
+    assert Config.canonical_device(None) is None
+    assert Config.visible_devices('cpu') == ''
+    assert Config.visible_devices('pro4500') == UUID_4500
+
+
+def test_device_names_without_gpus_are_the_old_ones(device_file):
+    assert Config.device_names() == ['cpu', 'cuda']
+    assert Config.canonical_device('cuda') == 'cuda'
+    assert Config.canonical_device('pro2000') is None
+    assert Config.visible_devices('cuda') is None  # CUDA_VISIBLE_DEVICES left alone
+    assert Config.visible_devices('cpu') == ''
 
 
 def test_requested_device_prefers_file_over_env(device_file, monkeypatch):
@@ -27,44 +74,66 @@ def test_requested_device_prefers_file_over_env(device_file, monkeypatch):
     assert Config.requested_device() == 'cuda'
 
 
+def test_requested_device_names(device_file, gpus, monkeypatch):
+    monkeypatch.setattr(Config, 'DEVICE', 'pro4500')
+    assert Config.requested_device() == 'pro4500'
+    device_file.write_text('cuda\n')
+    assert Config.requested_device() == 'pro2000'
+    device_file.write_text('pro6000\n')  # no longer listed
+    assert Config.requested_device() == 'pro4500'
+
+
 def test_requested_device_rejects_unknown_env(monkeypatch):
     monkeypatch.setattr(Config, 'DEVICE_FILE', None)
     monkeypatch.setattr(Config, 'DEVICE', 'metal')
     assert Config.requested_device() == 'cpu'
 
 
-@patch('app.services.tts._ensure_pocket_tts')
-def test_cuda_load_moves_model_and_drops_int8(_ensure, device_file, mock_tts_model):
-    device_file.write_text('cuda\n')
+# ── the engine on CUDA (in the worker) ─────────────────────────────────────────
+
+
+@patch('app.services.engine._ensure_pocket_tts')
+def test_cuda_load_moves_model_and_drops_int8(_ensure, mock_tts_model):
     mock_tts_model.to.return_value = mock_tts_model
     with (
-        patch('app.services.tts.TTSModel') as MockModel,
+        patch('app.services.engine.TTSModel') as MockModel,
         patch('torch.cuda.is_available', return_value=True),
     ):
         MockModel.load_model.return_value = mock_tts_model
-        service = TTSService()
-        service.load_model(language='english', quantize=True)
+        engine = TTSEngine()
+        engine.load_model(language='english', quantize=True, device='cuda')
     MockModel.load_model.assert_called_once_with(language='english', quantize=False)
     mock_tts_model.to.assert_called_once_with('cuda')
-    assert service._device == 'cuda'
+    assert engine._device == 'cuda'
+    assert engine._active['quantize'] is False
 
 
-@patch('app.services.tts._ensure_pocket_tts')
-def test_cuda_without_gpu_falls_back_to_cpu(_ensure, device_file, mock_tts_model, monkeypatch):
-    device_file.write_text('cuda\n')
+@patch('app.services.engine._ensure_pocket_tts')
+def test_cuda_without_gpu_falls_back_to_cpu(_ensure, mock_tts_model, monkeypatch):
     monkeypatch.setattr(Config, 'CPU_THREADS', 3)
     with (
-        patch('app.services.tts.TTSModel') as MockModel,
+        patch('app.services.engine.TTSModel') as MockModel,
         patch('torch.cuda.is_available', return_value=False),
         patch('torch.set_num_threads') as set_threads,
     ):
         MockModel.load_model.return_value = mock_tts_model
-        service = TTSService()
-        service.load_model(language='english', quantize=True)
+        engine = TTSEngine()
+        engine.load_model(language='english', quantize=True, device='cuda')
     MockModel.load_model.assert_called_once_with(language='english', quantize=True)
     mock_tts_model.to.assert_not_called()
     set_threads.assert_called_once_with(3)
-    assert service._device == 'cpu'
+    assert engine._device == 'cpu'
+
+
+@patch('app.services.engine._ensure_pocket_tts')
+def test_cpu_load_never_asks_for_cuda(_ensure, mock_tts_model):
+    with (
+        patch('app.services.engine.TTSModel') as MockModel,
+        patch('torch.cuda.is_available') as available,
+    ):
+        MockModel.load_model.return_value = mock_tts_model
+        TTSEngine().load_model(language='english')
+    available.assert_not_called()
 
 
 def test_to_device_walks_nested_state():
@@ -73,143 +142,11 @@ def test_to_device_walks_nested_state():
     assert torch.equal(out['a']['k'], torch.zeros(2)) and out['b'][1] == 3 and out['c'] == 'x'
 
 
-def test_switch_moves_model_and_voices_in_process(device_file):
-    service = TTSService()
-    service._device = 'cpu'
-    service.model = MagicMock()
-    service.model.to.return_value = service.model
-    service.voice_cache['v'] = {'k': torch.zeros(2)}
-    with patch('torch.cuda.is_available', return_value=True), patch('threading.Thread') as thread:
-        assert service.request_device('cuda') == 'switching'
-    assert device_file.read_text().strip() == 'cuda'
-    assert service._switching is True and service._loading is False
-    target = thread.call_args.kwargs['target']
-    with patch('app.services.tts._to_device', side_effect=lambda s, d, *a: ('moved', d)):
-        target(*thread.call_args.kwargs['args'])
-    service.model.to.assert_called_once_with('cuda')
-    assert service.voice_cache['v'] == ('moved', 'cuda')
-    assert service._device == 'cuda' and service._switching is False
-
-
-def test_switch_to_cpu_frees_cuda_cache_and_sets_threads(device_file, monkeypatch):
-    monkeypatch.setattr(Config, 'CPU_THREADS', 4)
-    service = TTSService()
-    service._device = 'cuda'
-    service.model = MagicMock()
-    service.model.to.return_value = service.model
-    with (
-        patch('torch.cuda.is_initialized', return_value=True),
-        patch('torch.cuda.empty_cache') as empty,
-        patch('torch.set_num_threads') as threads,
-    ):
-        service._move_to('cpu')
-    empty.assert_called_once()
-    threads.assert_called_once_with(4)
-    assert service._device == 'cpu'
-
-
-def test_failed_switch_stays_on_previous_device(device_file):
-    service = TTSService()
-    service._device = 'cpu'
-    service.model = MagicMock()
-    service.model.to.side_effect = [RuntimeError('CUDA out of memory'), service.model]
-    service._move_to('cuda')
-    assert [c.args[0] for c in service.model.to.call_args_list] == ['cuda', 'cpu']
-    assert service._device == 'cpu' and service._switching is False
-
-
-def test_switch_refused_while_switching(device_file):
-    service = TTSService()
-    service._switching = True
-    assert service.request_device('cuda') == 'busy'
-
-
-def test_quantized_model_cannot_move_to_the_gpu(device_file):
-    service = TTSService()
-    service._device = 'cpu'
-    service._active = {'source': 'language', 'value': 'english', 'quantize': True}
-    with patch('torch.cuda.is_available', return_value=True):
-        with pytest.raises(RuntimeError, match='int8'):
-            service.request_device('cuda')
-        assert service.request_device('cpu') == 'unchanged'
-    assert service._switching is False
-    assert device_file.read_text() == 'cpu\n'
-
-
-def test_generation_moves_a_stale_voice_state(device_file):
-    service = TTSService()
-    service._device = 'cpu'
-    service._model_loaded = True
-    service.model = MagicMock()
-    with patch('app.services.tts._to_device', side_effect=lambda s, d, *a: ('moved', d)):
-        service.generate_audio({'k': 1}, 'hi')
-    service.model.generate_audio.assert_called_once_with(('moved', 'cpu'), 'hi')
-
-
-def test_switch_to_current_device_is_a_noop(device_file):
-    service = TTSService()
-    service._device = 'cpu'
-    with patch('threading.Timer') as timer:
-        assert service.request_device('cpu') == 'unchanged'
-    timer.assert_not_called()
-    assert service._loading is False
-
-
-def test_switch_to_unusable_cuda_does_not_loop(device_file):
-    service = TTSService()
-    service._device = 'cpu'
-    with patch('torch.cuda.is_available', return_value=False), patch('threading.Timer') as timer:
-        assert service.request_device('cuda') == 'unchanged'
-    timer.assert_not_called()
-
-
-def test_switch_disabled_without_device_file(monkeypatch):
-    monkeypatch.setattr(Config, 'DEVICE_FILE', None)
-    with pytest.raises(RuntimeError):
-        TTSService().request_device('cuda')
-
-
-def test_switch_refused_while_reloading(device_file):
-    service = TTSService()
-    service._loading = True
-    assert service.request_device('cuda') == 'busy'
-
-
-@pytest.fixture
-def client():
-    return create_app().test_client()
-
-
-@pytest.fixture
-def svc():
-    import app.services.tts as tts_module
-
-    service = MagicMock()
-    service.is_loaded = True
-    service._device = 'cpu'
-    service._loading = False
-    service._switching = False
-    tts_module._tts_service = service
-    yield service
-    tts_module._tts_service = None
-
-
-def test_get_device(client, svc, device_file):
-    device_file.write_text('cuda\n')
-    body = client.get('/v1/device').get_json()
-    assert body == {'device': 'cpu', 'requested': 'cuda', 'switching': False, 'switchable': True}
-
-
-@pytest.mark.parametrize('result,code', [('switching', 202), ('unchanged', 200), ('busy', 409)])
-def test_post_device_codes(client, svc, result, code):
-    svc.request_device.return_value = result
-    assert client.post('/v1/device', json={'device': 'cuda'}).status_code == code
-
-
-def test_post_device_validates(client, svc):
-    assert client.post('/v1/device', json={'device': 'gpu'}).status_code == 400
-    svc.request_device.side_effect = RuntimeError('disabled')
-    assert client.post('/v1/device', json={'device': 'cpu'}).status_code == 403
+def test_to_device_casts_only_floating_tensors():
+    out = _to_device(
+        {'k': torch.zeros(2), 'pos': torch.zeros(2, dtype=torch.long)}, 'cpu', torch.bfloat16
+    )
+    assert out['k'].dtype == torch.bfloat16 and out['pos'].dtype == torch.long
 
 
 class _Attn(torch.nn.Module):
@@ -223,7 +160,7 @@ class _Attn(torch.nn.Module):
 
 
 def test_set_precision_casts_layers_and_keeps_float32_around_them():
-    from app.services.tts import _set_precision
+    from app.services.engine import _set_precision
 
     model = torch.nn.Sequential(_Attn(), torch.nn.LayerNorm(4), torch.nn.Linear(4, 2))
     _set_precision(model, torch.bfloat16)
@@ -248,14 +185,76 @@ def test_set_precision_casts_layers_and_keeps_float32_around_them():
     ],
 )
 def test_gpu_dtype(monkeypatch, value, expected):
-    from app.services.tts import _gpu_dtype
+    from app.services.engine import _gpu_dtype
 
     monkeypatch.setattr(Config, 'GPU_DTYPE', value)
     assert _gpu_dtype() == expected
 
 
-def test_to_device_casts_only_floating_tensors():
-    out = _to_device(
-        {'k': torch.zeros(2), 'pos': torch.zeros(2, dtype=torch.long)}, 'cpu', torch.bfloat16
-    )
-    assert out['k'].dtype == torch.bfloat16 and out['pos'].dtype == torch.long
+# ── /v1/device ─────────────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def client():
+    return create_app().test_client()
+
+
+@pytest.fixture
+def svc():
+    import app.services.tts as tts_module
+
+    service = MagicMock()
+    service.is_loaded = True
+    service._device = 'cpu'
+    service._loading = False
+    service._switching = False
+    service._restarting = False
+    tts_module._tts_service = service
+    yield service
+    tts_module._tts_service = None
+
+
+def test_get_device(client, svc, device_file):
+    device_file.write_text('cuda\n')
+    body = client.get('/v1/device').get_json()
+    assert body == {'device': 'cpu', 'requested': 'cuda', 'switching': False, 'switchable': True}
+
+
+def test_get_device_names(client, svc, device_file, gpus):
+    svc._device = 'pro4500'
+    svc._restarting = True
+    device_file.write_text('cuda\n')
+    body = client.get('/v1/device').get_json()
+    assert body == {
+        'device': 'pro4500',
+        'requested': 'pro2000',
+        'switching': True,
+        'switchable': True,
+    }
+
+
+@pytest.mark.parametrize('result,code', [('switching', 202), ('unchanged', 200), ('busy', 409)])
+def test_post_device_codes(client, svc, device_file, result, code):
+    svc.request_device.return_value = result
+    assert client.post('/v1/device', json={'device': 'cuda'}).status_code == code
+
+
+def test_post_device_resolves_names(client, svc, device_file, gpus):
+    svc.request_device.return_value = 'switching'
+    resp = client.post('/v1/device', json={'device': 'CUDA'})
+    assert resp.status_code == 202 and resp.get_json()['device'] == 'pro2000'
+    svc.request_device.assert_called_once_with('pro2000')
+
+
+def test_post_device_validates(client, svc, device_file, gpus):
+    resp = client.post('/v1/device', json={'device': 'gpu'})
+    assert resp.status_code == 400
+    assert resp.get_json()['available'] == ['cpu', 'cuda', 'pro2000', 'pro4500']
+    assert client.post('/v1/device', json={'device': 7}).status_code == 400
+    assert client.post('/v1/device', json=['cpu']).status_code == 400
+    svc.request_device.side_effect = RuntimeError('disabled')
+    assert client.post('/v1/device', json={'device': 'cpu'}).status_code == 403
+
+
+def test_post_device_names_need_gpus(client, svc, device_file):
+    assert client.post('/v1/device', json={'device': 'pro2000'}).status_code == 400

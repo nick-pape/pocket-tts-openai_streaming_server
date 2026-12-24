@@ -20,6 +20,27 @@ def get_base_path() -> Path:
     return Path(__file__).parent.parent
 
 
+def parse_gpus(spec: str) -> dict[str, str]:
+    """Parse POCKET_TTS_GPUS ('pro2000=GPU-<uuid>,pro4500=GPU-<uuid>') into
+    {name: CUDA_VISIBLE_DEVICES value}, in the order listed.
+
+    Names are lower-cased; 'cpu' and 'cuda' are reserved. Raises ValueError on a
+    malformed entry.
+    """
+    gpus: dict[str, str] = {}
+    for entry in spec.split(','):
+        if not entry.strip():
+            continue
+        name, sep, value = entry.partition('=')
+        name, value = name.strip().lower(), value.strip()
+        if not sep or not name or not value:
+            raise ValueError(f'expected name=GPU-<uuid>, got {entry.strip()!r}')
+        if name in ('cpu', 'cuda') or name in gpus:
+            raise ValueError(f'GPU name {name!r} is reserved or listed twice')
+        gpus[name] = value
+    return gpus
+
+
 class Config:
     """Application configuration loaded from environment variables."""
 
@@ -36,9 +57,14 @@ class Config:
     LANGUAGE = os.environ.get('POCKET_TTS_LANGUAGE', None)
     QUANTIZE = os.environ.get('POCKET_TTS_QUANTIZE', 'false').lower() == 'true'
 
-    # Device: 'cpu' (default) or 'cuda'. 'cuda' falls back to CPU when no GPU is
-    # usable. int8 quantization is CPU-only, so QUANTIZE is ignored on CUDA.
+    # Device: 'cpu' (default), 'cuda' or a POCKET_TTS_GPUS name. A GPU falls back to the
+    # CPU at boot when it is not usable. int8 quantization is CPU-only, so QUANTIZE is
+    # ignored on a GPU.
     DEVICE = os.environ.get('POCKET_TTS_DEVICE', 'cpu').strip().lower()
+    # Named GPUs: 'pro2000=GPU-<uuid>,pro4500=GPU-<uuid>'. The model runs in a worker
+    # process started with CUDA_VISIBLE_DEVICES set to the device's UUID ('' on the CPU);
+    # 'cuda' means the first one listed. Unset, 'cuda' leaves CUDA_VISIBLE_DEVICES as it is.
+    GPUS = os.environ.get('POCKET_TTS_GPUS', '')
     # Torch intra-op threads on CPU. 0 keeps pocket-tts's own default (1).
     CPU_THREADS = int(os.environ.get('POCKET_TTS_CPU_THREADS', '0'))
     # Weight precision on CUDA: float32 (default) or bfloat16 / float16. Half precision
@@ -142,13 +168,45 @@ class Config:
         return str(cls.BASE_PATH / 'static')
 
     @classmethod
+    def gpus(cls) -> dict[str, str]:
+        """POCKET_TTS_GPUS as {name: CUDA_VISIBLE_DEVICES value} (see parse_gpus)."""
+        return parse_gpus(cls.GPUS)
+
+    @classmethod
+    def device_names(cls) -> list[str]:
+        """The names POST /v1/device accepts."""
+        return ['cpu', 'cuda', *cls.gpus()]
+
+    @classmethod
+    def canonical_device(cls, name) -> str | None:
+        """'cpu', a POCKET_TTS_GPUS name, or 'cuda' (the first such name when there is one);
+        None for anything else."""
+        if not isinstance(name, str):
+            return None
+        name = name.strip().lower()
+        gpus = cls.gpus()
+        if name == 'cpu' or name in gpus:
+            return name
+        if name == 'cuda':
+            return next(iter(gpus), 'cuda')
+        return None
+
+    @classmethod
+    def visible_devices(cls, device: str) -> str | None:
+        """CUDA_VISIBLE_DEVICES for a worker on `device` (canonical): '' on the CPU, the
+        listed UUID for a POCKET_TTS_GPUS name, None (left as it is) for a plain 'cuda'."""
+        if device == 'cpu':
+            return ''
+        return cls.gpus().get(device)
+
+    @classmethod
     def requested_device(cls) -> str:
-        """The device to run on: DEVICE_FILE's value if set and valid, else DEVICE."""
+        """The device to run on (canonical): DEVICE_FILE's value if set and valid, else DEVICE."""
         if cls.DEVICE_FILE:
             try:
-                value = Path(cls.DEVICE_FILE).read_text().strip().lower()
-                if value in ('cpu', 'cuda'):
+                value = cls.canonical_device(Path(cls.DEVICE_FILE).read_text())
+                if value:
                     return value
             except OSError:
                 pass
-        return cls.DEVICE if cls.DEVICE in ('cpu', 'cuda') else 'cpu'
+        return cls.canonical_device(cls.DEVICE) or 'cpu'

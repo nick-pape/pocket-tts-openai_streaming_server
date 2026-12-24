@@ -1,18 +1,19 @@
-"""A client that goes away mid-stream (barge-in) must stop generation and free the TTS lock."""
+"""A client that goes away mid-stream (barge-in) must stop generation at once.
+
+The HTTP side (a disconnect cancels the request in a real worker process) is in
+test_worker.py; here, the engine and the atempo stream.
+"""
 
 import subprocess
 import sys
 import threading
 import time
-from unittest.mock import MagicMock
 
 import pytest
 import torch
 
-import app.services.tts as tts_module
-from app import create_app
 from app.services import audio
-from app.services.tts import TTSService
+from app.services.engine import TTSEngine
 
 # Stands in for ffmpeg: copies stdin to stdout, so its pipes fill up like ffmpeg's do
 # when nobody reads its output.
@@ -46,30 +47,35 @@ class FakeModel:
 
 
 @pytest.fixture
-def service():
-    service = TTSService()
-    service.model = FakeModel()
-    service._model_loaded = True
-    return service
+def engine():
+    engine = TTSEngine()
+    engine.model = FakeModel()
+    return engine
 
 
-def test_closing_a_stream_sets_stop_and_releases_the_lock(service):
-    stream = service.generate_audio_stream({}, 'a long text')
+def test_closing_a_stream_sets_stop_and_winds_generation_down(engine):
+    stream = engine.generate_audio_stream({}, 'a long text')
     next(stream)
     next(stream)
-    assert service._lock.locked()
     stream.close()
-    (stop,) = service.model.stops
+    (stop,) = engine.model.stops
     assert stop.is_set()
-    assert service.model.wound_down.is_set()  # drained before the lock was released
-    assert not service._lock.locked()
+    assert engine.model.wound_down.is_set()  # drained before close() returned
 
 
-def test_a_finished_stream_leaves_stop_unset(service):
-    service.model.frames = 3
-    assert len(list(service.generate_audio_stream({}, 'short'))) == 3
-    assert not service.model.stops[0].is_set()
-    assert not service._lock.locked()
+def test_setting_stop_ends_the_stream(engine):
+    stop = threading.Event()
+    stream = engine.generate_audio_stream({}, 'a long text', stop)
+    next(stream)
+    stop.set()
+    assert len(list(stream)) <= 1
+    assert engine.model.wound_down.is_set()
+
+
+def test_a_finished_stream_leaves_stop_unset(engine):
+    engine.model.frames = 3
+    assert len(list(engine.generate_audio_stream({}, 'short'))) == 3
+    assert not engine.model.stops[0].is_set()
 
 
 @pytest.fixture
@@ -95,35 +101,3 @@ def test_atempo_stream_cleanup_does_not_wait_for_the_feeder(fake_ffmpeg):
     out.close()
     assert time.monotonic() - t0 < 1  # was 5 s: join(timeout=5) before killing ffmpeg
     assert closed.wait(1)  # the source was closed, not just abandoned
-
-
-@pytest.mark.parametrize('speed', [1.0, 0.9])
-def test_client_disconnect_frees_the_lock_promptly(service, fake_ffmpeg, speed, monkeypatch):
-    service.get_voice_state = MagicMock(return_value={})
-    service.validate_voice = MagicMock(return_value=(True, 'ok'))
-    monkeypatch.setattr(tts_module, '_tts_service', service)
-    monkeypatch.setattr('app.routes.ffmpeg_available', lambda: True)
-    client = create_app().test_client()
-
-    resp = client.post(
-        '/v1/audio/speech',
-        json={
-            'input': 'a long text',
-            'voice': 'alba',
-            'response_format': 'pcm',
-            'stream': True,
-            'speed': speed,
-        },
-        buffered=False,
-    )
-    body = iter(resp.response)
-    next(body)
-    next(body)
-    time.sleep(0.3)
-    t0 = time.monotonic()
-    resp.close()  # what the WSGI server does when the client goes away
-    assert service._lock.acquire(timeout=1)
-    assert time.monotonic() - t0 < 1
-    service._lock.release()
-    assert service.model.stops[0].is_set()
-    assert service.model.wound_down.wait(1)
