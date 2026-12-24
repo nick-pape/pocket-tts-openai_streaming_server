@@ -67,14 +67,14 @@ def init_tts_service(
         language: Optional language identifier (e.g., english, french_24l)
         quantize: Whether to apply dynamic int8 quantization
     """
+    import atexit
+
     from app.services.tts import get_tts_service
 
     logger = get_logger()
     tts = get_tts_service()
 
-    # Load model
-    tts.load_model(model_path=model_path, language=language, quantize=quantize)
-
+    # The worker process gets the voices and cache dirs when it starts: set them first.
     # Pre-create the voice cache directory (or log warning if not writable)
     tts._ensure_cache_dir()
 
@@ -83,5 +83,9 @@ def init_tts_service(
         tts.set_voices_dir(voices_dir)
     elif Config.IS_FROZEN and (Config.BASE_PATH / 'voices').is_dir():
         tts.set_voices_dir(str(Config.BASE_PATH / 'voices'))  # bundled in the executable
+
+    # Start the model's worker process (and end it when this process exits)
+    tts.load_model(model_path=model_path, language=language, quantize=quantize)
+    atexit.register(tts.shutdown)
 
     logger.info('TTS service initialized')

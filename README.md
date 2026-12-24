@@ -13,6 +13,7 @@ Tested and working fully with [WingmanAI by Shipbit](https://www.wingman-ai.com/
 - 🐳 **Docker Ready** - One-command deployment
 - 💻 **Cross-platform** - Runs on Windows, macOS, and Linux
 - ⚡ **CPU Optimized** - No GPU required
+- 🎛️ **Optional GPU** - Run on CUDA, and move between GPUs and the CPU at runtime (`POST /v1/device`)
 - 🎤 **Text pre-processing** - Clean text for words and symbols TTS usually has difficulty with, automatically
 
 ## Quick Start
@@ -141,6 +142,10 @@ with client.audio.speech.with_streaming_response.create(
 | `/health`          | GET    | Health check for container orchestration |
 | `/v1/voices`       | GET    | List available voices                    |
 | `/v1/audio/speech` | POST   | Generate speech audio                    |
+| `/v1/model`        | GET    | Active model, boot model, languages      |
+| `/v1/model`        | POST   | Load another language / int8 (202)       |
+| `/v1/device`       | GET    | Device the model runs on                 |
+| `/v1/device`       | POST   | Move the model to another device (202)   |
 
 **Speech Parameters:**
 
@@ -210,7 +215,42 @@ The `voices/` directory includes 150+ community-contributed voices.
 | `POCKET_TTS_TEXT_PREPROCESS_DEFAULT`| `true`     | Enable text preprocessing by default   |
 | `POCKET_TTS_LOG_LEVEL`              | `INFO`     | Log level: DEBUG, INFO, WARNING, ERROR |
 | `POCKET_TTS_LOG_DIR`                | `./logs`   | Log files directory                    |
+| `POCKET_TTS_DEVICE`                 | `cpu`      | `cpu`, `cuda` or a `POCKET_TTS_GPUS` name |
+| `POCKET_TTS_GPUS`                   | -          | Named GPUs: `pro2000=GPU-<uuid>,pro4500=GPU-<uuid>` |
+| `POCKET_TTS_DEVICE_FILE`            | -          | Enables `POST /v1/device`; holds the device chosen there |
+| `POCKET_TTS_GPU_DTYPE`              | `float32`  | Weights on CUDA: `float32`, `bfloat16` or `float16` |
+| `POCKET_TTS_CPU_THREADS`            | pocket-tts's 1 | Torch threads on the CPU            |
 | `HF_TOKEN`                          | -          | Hugging Face token (for voice cloning) |
+
+### GPU and Device Switching
+
+The model runs in a worker subprocess; the HTTP process never initialises CUDA. The worker
+is started with `CUDA_VISIBLE_DEVICES` set for its device: `''` on the CPU, the GPU's UUID
+for a name listed in `POCKET_TTS_GPUS`. With `POCKET_TTS_GPUS` unset, `cuda` leaves
+`CUDA_VISIBLE_DEVICES` as it is (the GPU the container sees).
+
+`POST /v1/device {"device": "pro2000"}` (or `cpu`, or `cuda` = the first listed GPU) moves
+the model:
+
+1. A new worker starts on that device and loads the model, the default voice (`alba`) and
+   the recently used ones, and generates once to warm up. The old worker serves meanwhile.
+2. New requests then go to the new worker. The old one finishes the streams it is running
+   and exits; its exit frees its CUDA context, so the GPU it leaves holds nothing of ours.
+
+Responses: `202` while switching, `200` if already there, `409` while a switch or reload
+runs, `400` for an unknown device, `403` without `POCKET_TTS_DEVICE_FILE`. The chosen name is
+written to `POCKET_TTS_DEVICE_FILE` and used at the next start. `GET /v1/device` returns
+`{device, requested, switching, switchable}`; `switching` stays `true` until the old worker
+has exited, so a controller can wait for it before giving the GPU to someone else. If the new
+worker fails to start (no usable GPU, out of memory), the old one stays.
+
+int8 quantization is CPU-only: on a GPU the model runs at full precision (or
+`POCKET_TTS_GPU_DTYPE`), and back on the CPU it is int8 again. `POST /v1/model` also replaces
+the worker, on the same device; the old model keeps serving until the new one is ready.
+
+If the worker dies, a new one starts on the same device (retrying with backoff). Speech
+requests get `503` with `Retry-After: 2` until it is ready, `/health` reports unhealthy and
+`GET /v1/device` reports `switching`; a stream that was running when it died is cut off.
 
 ### Docker Compose Options
 
@@ -232,7 +272,10 @@ pocket-tts-openai_streaming_server/
 │   ├── routes.py          # API endpoints
 │   └── services/          # Business logic
 │       ├── audio.py       # Audio conversion
-│       └── tts.py         # TTS service
+│       ├── tts.py         # TTS service: routes requests to the worker, switches device
+│       ├── worker.py      # The worker process the model runs in, and its pipe protocol
+│       ├── engine.py      # The model, voice states and generation (in the worker)
+│       ├── voice_cache.py # Voice resolution and the cloned-voice cache
 |       |-- preprocess.py  # Text preprocessor
 ├── static/                 # Web UI assets
 ├── templates/              # HTML templates

@@ -1,13 +1,18 @@
-"""Pure filename and path logic for per-model cached voice states.
+"""Pure filename and path logic for per-model cached voice states, and VoiceLookup, the
+voice resolution both the HTTP process and the TTS worker use.
 
 Kept separate from tts.py so it can be exercised without loading pocket-tts.
 """
 
 import hashlib
+import os
 import re
 from pathlib import Path
 
 from app.config import Config
+from app.logging_config import get_logger
+
+logger = get_logger('voices')
 
 # Substituted away when sanitizing path-derived tags. Includes filesystem-illegal
 # characters AND `.`, since `parse_safetensors_name` uses `.` to delimit
@@ -181,3 +186,154 @@ def cache_is_stale(cache_path: Path, source_path: Path) -> bool:
     if metadata.get(ENCODER_KEY) != get_versions()['pocket_tts']:
         return True
     return metadata.get(SOURCE_KEY) != file_sha256(source_path)
+
+
+class VoiceLookup:
+    """Voice resolution over the voices dir and the cache dir. It needs no model, so both
+    the HTTP process (validate_voice, list_voices) and the worker's engine
+    (get_voice_state) use it.
+
+    Subclasses set voices_dir, cache_dir and _active (the loaded model's settings).
+    """
+
+    voices_dir: str | None = None
+    cache_dir: Path | None = None
+    _active: dict | None = None
+
+    def _ensure_cache_dir(self) -> None:
+        """Create the voice cache directory on first need. Tolerate read-only FS."""
+        if self.cache_dir is None:
+            return
+        try:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            logger.warning(
+                f'Voice cache dir {self.cache_dir} is not writable ({e}); '
+                f'cache persistence disabled.'
+            )
+            self.cache_dir = None
+
+    def set_voices_dir(self, voices_dir: str | None) -> None:
+        """
+        Set the directory for custom voice files.
+
+        Args:
+            voices_dir: Path to directory containing voice files
+        """
+        if voices_dir and os.path.isdir(voices_dir):
+            self.voices_dir = voices_dir
+            logger.info(f'Voices directory set to: {voices_dir}')
+        elif voices_dir:
+            logger.warning(f'Voices directory not found: {voices_dir}')
+            self.voices_dir = None
+        else:
+            self.voices_dir = None
+
+    def _active_model(self) -> str:
+        """The language or config path the model was loaded from (pocket-tts's default if none)."""
+        value = (self._active or {}).get('value')
+        if value:
+            return value
+        from pocket_tts.default_parameters import DEFAULT_LANGUAGE
+
+        return DEFAULT_LANGUAGE
+
+    def _resolve_voice_path(self, voice_id_or_path: str) -> str:
+        """Resolve a voice identifier using per-model cache preference.
+
+        Raises ValueError on unsafe URL schemes (retained from previous behavior).
+        """
+
+        # Retain SSRF protection.
+        if voice_id_or_path.startswith(('http://', 'https://')):
+            raise ValueError(
+                f'URL scheme not allowed for security reasons: {voice_id_or_path[:50]}. '
+                "Use 'hf://' for HuggingFace models or provide a local file path."
+            )
+
+        if voice_id_or_path.startswith('hf://'):
+            return voice_id_or_path
+
+        # Built-in names pass through untouched (pocket-tts handles resolution).
+        if voice_id_or_path.lower() in Config.BUILTIN_VOICES:
+            return voice_id_or_path.lower()
+
+        # Absolute path hit.
+        if os.path.isabs(voice_id_or_path) and os.path.exists(voice_id_or_path):
+            return voice_id_or_path
+
+        voices_path = Path(self.voices_dir) if self.voices_dir else None
+
+        # Backwards-compat: accept full filenames (e.g. `emma.wav`) by checking
+        # for an exact match in cache_dir / voices_dir before falling through
+        # to stem-based resolution. Without this, `voice_id_or_path` containing
+        # an extension would never match anything and pocket-tts would receive
+        # the raw string.
+        for directory in (self.cache_dir, voices_path):
+            if directory:
+                exact = directory / voice_id_or_path
+                if exact.exists():
+                    return str(exact)
+
+        resolved = resolve_voice_path(
+            voice_id=voice_id_or_path,
+            active_model=self._active_model(),
+            voices_dir=voices_path,
+            cache_dir=self.cache_dir,
+        )
+        return str(resolved) if isinstance(resolved, Path) else resolved
+
+    def validate_voice(self, voice_id_or_path: str) -> tuple[bool, str]:
+        """
+        Validate if a voice can be loaded (fast check without full loading).
+
+        Args:
+            voice_id_or_path: Voice identifier
+
+        Returns:
+            Tuple of (is_valid, message)
+        """
+        # Block unsafe URL schemes first
+        if voice_id_or_path.startswith(('http://', 'https://')):
+            return (
+                False,
+                'HTTP/HTTPS URLs are not allowed for security reasons. Use hf:// for HuggingFace models.',
+            )
+
+        try:
+            resolved = self._resolve_voice_path(voice_id_or_path)
+        except ValueError as e:
+            return False, str(e)
+
+        # Built-in voices are always valid
+        if resolved.lower() in Config.BUILTIN_VOICES:
+            return True, f'Built-in voice: {resolved}'
+
+        # HuggingFace URLs - assume valid
+        if resolved.startswith('hf://'):
+            return True, f'HuggingFace voice: {resolved}'
+
+        # Local file - check existence
+        if os.path.exists(resolved):
+            return True, f'Local voice file: {resolved}'
+
+        return False, f'Voice not found: {voice_id_or_path}'
+
+    def list_voices(self) -> list[dict]:
+        """List built-in voices and custom voices (one entry per stem)."""
+
+        voices: list[dict] = []
+
+        # Built-in voices (sorted).
+        for name in sorted(Config.BUILTIN_VOICES):
+            voices.append({'id': name, 'name': name.capitalize(), 'type': 'builtin'})
+
+        voices_path = Path(self.voices_dir) if self.voices_dir else None
+        stems = list_voice_stems(voices_dir=voices_path, cache_dir=self.cache_dir)
+
+        for stem in stems:
+            # Format name: "bobby_mcfern" -> "Bobby Mcfern"
+            clean_name = stem.replace('_', ' ').replace('-', ' ').title()
+            voices.append({'id': stem, 'name': clean_name, 'type': 'custom'})
+
+        return voices

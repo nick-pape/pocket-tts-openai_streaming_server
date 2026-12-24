@@ -138,11 +138,30 @@ def test_post_model_accepts_omitted_quantize(client, mock_tts_service):
     )
 
 
-def test_speech_returns_503_when_loading(client, mock_tts_service):
-    mock_tts_service._loading = True
+def test_speech_returns_503_while_the_worker_restarts(client, mock_tts_service):
+    from app.services.worker import WorkerUnavailable
+
+    mock_tts_service.get_voice_state.side_effect = WorkerUnavailable(
+        'The TTS worker is restarting; retry shortly.'
+    )
     resp = client.post('/v1/audio/speech', json={'input': 'hi', 'voice': 'alba'})
     assert resp.status_code == 503
-    assert 'reloading' in resp.get_json()['error'].lower()
+    assert resp.headers['Retry-After'] == '2'
+    assert 'restarting' in resp.get_json()['error'].lower()
+
+
+def test_speech_is_served_during_a_reload(client, mock_tts_service, monkeypatch):
+    """The old worker serves requests until the new model's worker is ready."""
+    import io
+
+    import app.routes as routes_module
+
+    mock_tts_service._loading = True
+    mock_tts_service.get_voice_state.return_value = 'alba'
+    mock_tts_service.generate_audio.return_value = MagicMock()
+    monkeypatch.setattr(routes_module, 'convert_audio', lambda *a, **k: io.BytesIO(b'\x00' * 16))
+    resp = client.post('/v1/audio/speech', json={'input': 'hi', 'voice': 'alba'})
+    assert resp.status_code == 200
 
 
 def test_speech_voice_load_error_is_400(client, mock_tts_service):

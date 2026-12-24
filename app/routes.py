@@ -31,6 +31,7 @@ from app.services.audio import (
 from app.services.preprocess import TextPreprocessor
 from app.services.tts import get_tts_service
 from app.services.versions import get_versions
+from app.services.worker import WorkerUnavailable
 
 logger = get_logger('routes')
 
@@ -193,13 +194,14 @@ def post_model():
 
 @api.route('/v1/device', methods=['GET'])
 def get_device():
-    """The device the model runs on, and the one requested (env or POST /v1/device)."""
+    """The device the model's worker runs on, and the one requested (env or POST /v1/device).
+    `switching` stays true until a worker that was replaced has exited."""
     tts = get_tts_service()
     return jsonify(
         {
             'device': tts._device if tts.is_loaded else None,
             'requested': Config.requested_device(),
-            'switching': bool(tts._loading or tts._switching),
+            'switching': bool(tts._loading or tts._switching or tts._restarting),
             'switchable': bool(Config.DEVICE_FILE),
         }
     )
@@ -207,19 +209,24 @@ def get_device():
 
 @api.route('/v1/device', methods=['POST'])
 def post_device():
-    """Move the model to 'cpu' or 'cuda' in this process (well under a second, after any
-    stream in flight; requests in between wait). 202 while moving, 200 if already there."""
+    """Move the model to 'cpu', 'cuda' or a POCKET_TTS_GPUS name: a new worker process starts
+    there, takes new requests once it is warm, and the old one exits after its streams in
+    flight (freeing its GPU). 202 while switching, 200 if already there, 409 while a switch
+    or reload runs, 400 for an unknown name, 403 without POCKET_TTS_DEVICE_FILE."""
     data = request.json
-    device = data.get('device') if isinstance(data, dict) else None
-    if device not in ('cpu', 'cuda'):
-        return jsonify({'error': "Field 'device' must be 'cpu' or 'cuda'"}), 400
+    device = Config.canonical_device(data.get('device') if isinstance(data, dict) else None)
+    if device is None:
+        names = Config.device_names()
+        return jsonify(
+            {'error': f"Field 'device' must be one of: {', '.join(names)}", 'available': names}
+        ), 400
     tts = get_tts_service()
     try:
         result = tts.request_device(device)
     except RuntimeError as e:
         return jsonify({'error': str(e)}), 403
     if result == 'busy':
-        return jsonify({'error': 'A model reload is already in progress.'}), 409
+        return jsonify({'error': 'A device switch or model reload is already in progress.'}), 409
     if result == 'unchanged':
         return jsonify({'status': 'unchanged', 'device': tts._device}), 200
     return jsonify({'status': 'switching', 'device': device}), 202
@@ -290,9 +297,6 @@ def generate_speech():
 
     tts = get_tts_service()
 
-    if tts._loading:
-        return jsonify({'error': 'Model is reloading; retry shortly.'}), 503
-
     # Validate voice first
     is_valid, msg = tts.validate_voice(voice)
     if not is_valid:
@@ -306,7 +310,8 @@ def generate_speech():
         ), 400
 
     try:
-        voice_state = tts.get_voice_state(voice)
+        # Loads the voice in the worker; the key names it in the generate calls.
+        voice_key = tts.get_voice_state(voice)
 
         # An explicit `stream` wins; STREAM_DEFAULT applies only when it is omitted.
         if stream_request is None:
@@ -329,9 +334,12 @@ def generate_speech():
             text = text_preprocessor.process(text)
             # logger.info(f'Preprocessed text: {text}')
         if use_streaming:
-            return _stream_audio(tts, voice_state, text, target_format, speed=speed)
-        return _generate_file(tts, voice_state, text, target_format, speed=speed)
+            return _stream_audio(tts, voice_key, text, target_format, speed=speed)
+        return _generate_file(tts, voice_key, text, target_format, speed=speed)
 
+    except WorkerUnavailable as e:
+        # The worker died and a new one is starting (a few seconds): retry.
+        return jsonify({'error': str(e)}), 503, {'Retry-After': '2'}
     except ValueError as e:
         logger.warning(f'Voice loading failed: {e}')
         return jsonify({'error': str(e)}), 400
@@ -340,9 +348,9 @@ def generate_speech():
         return jsonify({'error': str(e)}), 500
 
 
-def _generate_file(tts, voice_state, text: str, fmt: str, speed: float = 1.0):
+def _generate_file(tts, voice_key, text: str, fmt: str, speed: float = 1.0):
     """Generate complete audio and return as file."""
-    audio_tensor = tts.generate_audio(voice_state, text)  # logs the generation time
+    audio_tensor = tts.generate_audio(voice_key, text)  # logs the generation time
     audio_buffer = convert_audio(audio_tensor, tts.sample_rate, fmt)
     if speed != 1.0:
         audio_buffer = apply_atempo_buffer(audio_buffer, fmt, speed)
@@ -353,19 +361,19 @@ def _generate_file(tts, voice_state, text: str, fmt: str, speed: float = 1.0):
     )
 
 
-def _stream_audio(tts, voice_state, text: str, fmt: str, speed: float = 1.0):
+def _stream_audio(tts, voice_key, text: str, fmt: str, speed: float = 1.0):
     """Stream PCM chunks, in a WAV container when `fmt` is 'wav' (the caller allows only these)."""
     # Set when the client goes away, so generation stops even while the atempo feeder
     # thread is the one waiting on it.
     stop = threading.Event()
 
     def pcm_chunks():
-        stream = tts.generate_audio_stream(voice_state, text, stop=stop)
+        stream = tts.generate_audio_stream(voice_key, text, stop=stop)
         try:
             for chunk_tensor in stream:
                 yield tensor_to_pcm_bytes(chunk_tensor)
         finally:
-            stream.close()  # releases the TTS lock once generation has wound down
+            stream.close()  # cancels generation in the worker if it is still running
 
     def stream_with_header():
         if fmt == 'wav':
